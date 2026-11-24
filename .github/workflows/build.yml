@@ -148,6 +148,9 @@ jobs:
     needs: [check, windows, android, linux]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
@@ -158,19 +161,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
       - name: JavHub update channel
+        # (Cloudflare gives up on a slow upload after 100 s; the script waits for what JavHub is
+        # still receiving instead of sending the file again)
+        timeout-minutes: 90
         env:
           TOKEN: ${{ secrets.JAVHUB_UPLOAD_TOKEN }}
           URL: ${{ vars.JAVHUB_URL }}
+          VERSION: ${{ needs.check.outputs.version }}
+          BUILD: ${{ needs.check.outputs.build }}
         run: |
-          up() {
-            curl -sS --fail-with-body --retry 3 --max-time 900 -H "Authorization: Bearer $TOKEN" \
-              -F platform="$1" -F version="${{ needs.check.outputs.version }}" -F build="${{ needs.check.outputs.build }}" \
-              -F notes="<notes.txt" -F file=@"$2" "$URL/api/updates/upload"
-            echo
-          }
-          up windows JavHub-Setup-*.exe
-          up android JavHub-Android-*.apk
-          up linux JavHub-Linux-*.rpm
+          bash .github/upload-update.sh windows JavHub-Setup-*.exe
+          bash .github/upload-update.sh android JavHub-Android-*.apk
+          bash .github/upload-update.sh linux JavHub-Linux-*.rpm
       - name: GitHub pre-release
         env:
           GH_TOKEN: ${{ github.token }}
