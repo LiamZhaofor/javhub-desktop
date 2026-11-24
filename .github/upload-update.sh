@@ -32,18 +32,25 @@ else:
 ' "$platform" "$sha" "$BUILD"
 }
 
-for try in 1 2 3 4; do
+# the channel once nothing is coming in any more (up to 20 minutes for what still is): yes or no
+settled() {
+  local s
   s=$(state)
-  for _ in $(seq 40); do  # up to 20 minutes for what is still coming in
+  for _ in $(seq 40); do
     [ "$s" = receiving ] || break
-    echo "$platform: JavHub is still receiving an upload, waiting"
+    echo "$platform: JavHub is still receiving an upload, waiting" >&2
     sleep 30
     s=$(state)
   done
-  if [ "$s" = yes ]; then
-    echo "$platform: $file ($sha) is on the update channel"
-    exit 0
-  fi
+  echo "$s"
+}
+
+on_channel() {
+  [ "$(settled)" = yes ] && echo "$platform: $file ($sha) is on the update channel"
+}
+
+for try in 1 2 3 4; do
+  on_channel && exit 0
   [ "$try" = 1 ] || echo "$platform: not on the channel, sending it again (try $try)"
   if curl -sS --fail-with-body --http1.1 --max-time 900 -H "Authorization: Bearer $TOKEN" \
       -F platform="$platform" -F version="$VERSION" -F build="$BUILD" -F notes="<notes.txt" -F file=@"$file" \
@@ -55,5 +62,6 @@ for try in 1 2 3 4; do
   echo
   sleep 10
 done
+on_channel && exit 0  # (the last try, too, may have got there after all)
 echo "::error::$platform: $file did not reach the update channel"
 exit 1
