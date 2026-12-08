@@ -43,6 +43,9 @@ const javFreshHeader = 'X-Jav-Fresh';
 /// and end - where an MP4's index usually is - before 播放 is pressed, and
 /// resolved links are kept for an hour: playing a movie again does not wait
 /// for JavHub at all.
+///
+/// When mpv hangs up and does not come back (the movie was closed), or the
+/// player says it is gone ([release]), every request to the CDN ends at once.
 class JavStreamProxy {
   JavStreamProxy({
     this.chunkSize = 2 << 20,
@@ -166,6 +169,20 @@ class JavStreamProxy {
     } catch (_) {
       return url;
     }
+  }
+
+  /// The movie played from [url] (a loopback URL [wrap] gave) was closed: its
+  /// requests to the CDN end now, and so does mpv's read of it. Any other URL
+  /// is left alone.
+  void release(String url) {
+    final u = Uri.tryParse(url);
+    final server = _server;
+    if (u == null || server == null || u.host != InternetAddress.loopbackIPv4.address || u.port != server.port) return;
+    final seg = u.pathSegments;
+    final s = seg.length >= 2 && seg[0] == 's' ? _sessions.remove(seg[1]) : null;
+    if (s == null) return;
+    trace('released (${s.transfers.length} requests on their way)');
+    _dispose(s);
   }
 
   Uri? _origin(String url) {
@@ -348,7 +365,9 @@ class JavStreamProxy {
         // connection, and connections differ a lot and each stays as it is (most
         // run at ~6 MB/s, now and then one at 20-30): let end, it goes on where mpv
         // now reads, and the fast ones - done first, so taken up most - are kept.
-        if ((_msLeft(t) ?? 600) > 1500) _abort(t);
+        // With no player left (the movie was closed) none is let end: nobody
+        // would read it.
+        if (reader == null || (_msLeft(t) ?? 600) > 1500) _abort(t);
       }
       final stale = [
         for (final e in s.inflight.entries)
@@ -921,6 +940,8 @@ class JavStreamProxy {
 
   Future<void> _serve(HttpRequest req) async {
     final res = req.response;
+    Socket? socket;
+    var whole = false;
     try {
       final seg = req.uri.pathSegments;
       final s = seg.length >= 2 && seg[0] == 's' ? _sessions[seg[1]] : null;
@@ -953,21 +974,27 @@ class JavStreamProxy {
       res.contentLength = end - start + 1;
       if (req.method == 'HEAD') return;
 
+      trace('mpv reads ${req.headers.value(HttpHeaders.rangeHeader)} (chunk ${start ~/ chunkSize})');
+      // The body goes on the connection itself, which tells at once when mpv
+      // hangs up (a seek, or the movie closed). dart:io's response never does:
+      // writing to a connection mpv closed just goes on succeeding, and the read
+      // went on with nobody there, fetching the rest of the movie from the CDN.
+      final sock = socket = await res.detachSocket();
       // mpv reads a file through one connection at a time: a new request
       // means it seeked, and whatever the older ones still wanted is moot.
-      // (Writing to a connection mpv closed does not reliably fail, so
-      // without this an old reader could keep both upstream slots busy.)
-      trace('mpv reads ${req.headers.value(HttpHeaders.rangeHeader)} (chunk ${start ~/ chunkSize})');
       final reader = _Reader(start ~/ chunkSize, start % chunkSize);
       for (final old in s.readers) {
         old.alive = false;
       }
       s.readers.add(reader);
-      unawaited(res.done.then((_) {}, onError: (_) {}).whenComplete(() {
+      void hangUp() {
         if (!reader.alive) return;
         reader.alive = false;
+        trace('mpv hung up');
         _pump(s);
-      }));
+      }
+
+      sock.listen((_) {}, onDone: hangUp, onError: (_) => hangUp(), cancelOnError: true);
       _pump(s);
       var first = true;
       try {
@@ -992,8 +1019,8 @@ class JavStreamProxy {
             if (offset < c.length) {
               final data = c.read(offset, end - pos + 1);
               if (first) trace('first bytes for mpv: ${data.length} B');
-              res.add(data);
-              await res.flush();
+              sock.add(data);
+              await sock.flush();
               if (first) {
                 first = false;
                 trace('mpv gets its first bytes');
@@ -1009,6 +1036,7 @@ class JavStreamProxy {
           if (c.error != null) throw c.error!;
           if (c.isDone && offset >= c.length && c.length < chunkSize) break; // end of the file
         }
+        whole = pos > end;
       } finally {
         reader.alive = false;
         s.readers.remove(reader);
@@ -1017,9 +1045,22 @@ class JavStreamProxy {
     } catch (_) {
       // mpv closed the connection, or the CDN failed for good.
     } finally {
-      try {
-        await res.close();
-      } catch (_) {}
+      final sock = socket;
+      if (sock == null) {
+        try {
+          await res.close();
+        } catch (_) {}
+      } else {
+        // all of it sent: the connection ends after it; else it is cut (mpv is
+        // gone, or asks again from where it broke off)
+        if (whole) {
+          try {
+            await sock.flush();
+            await sock.close();
+          } catch (_) {}
+        }
+        sock.destroy();
+      }
     }
   }
 }

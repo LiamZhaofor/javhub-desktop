@@ -8,13 +8,13 @@ import 'package:media_kit/media_kit.dart';
 /// The phone's player and the system around it (Android):
 ///  - 小窗 (picture in picture): while a movie plays, going home shrinks it into a small
 ///    window (play / pause, back, forward on it) unless [autoSmallWindow] is off;
-///    [enterSmallWindow] does it from a button either way.
+///    [enterSmallWindow] does it from a button either way. Its ✕ closes the movie ([onClosed]).
 ///  - the media session: ColorOS 流体云, the control centre, the lock screen and headset
 ///    buttons show and control what is playing.
 /// The commands come back through [onCommand]; [inSmallWindow] says when the player should
 /// show nothing but the picture.
 class AndroidPlayback {
-  AndroidPlayback({required this.player, required this.title, required this.subtitle, required this.onCommand});
+  AndroidPlayback({required this.player, required this.title, required this.subtitle, required this.onCommand, this.onClosed});
 
   static const _pip = MethodChannel('javhub/pip');
   static const _media = MethodChannel('javhub/media');
@@ -27,6 +27,9 @@ class AndroidPlayback {
 
   /// play / pause / rewind / forward / seek:<ms>
   final void Function(String command) onCommand;
+
+  /// The small window was closed with its ✕ (or swiped away).
+  final VoidCallback? onClosed;
 
   final inSmallWindow = ValueNotifier<bool>(false);
 
@@ -52,8 +55,11 @@ class AndroidPlayback {
         case 'changed':
           inSmallWindow.value = call.arguments == true;
         case 'stopped':
-          // the small window was closed with its ✕, or the phone went to sleep: pause
+          // the phone went to sleep, or home without the small window: pause
           if (!inSmallWindow.value) unawaited(player.pause());
+        case 'closed':
+          inSmallWindow.value = false;
+          onClosed?.call();
       }
       return null;
     });

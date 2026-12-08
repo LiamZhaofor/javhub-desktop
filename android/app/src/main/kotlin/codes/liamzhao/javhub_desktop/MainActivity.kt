@@ -12,6 +12,7 @@ import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.util.Rational
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -38,6 +39,11 @@ class MainActivity : FlutterActivity() {
     private var pipW = 16
     private var pipH = 9
     private var pipPlaying = true
+
+    // in the small window since the app was last in front, and stopped (out of sight): closing
+    // the small window (its ✕, or swiping it away) stops the activity without bringing it back
+    private var wasSmall = false
+    private var stopped = false
 
     private val mediaReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -212,12 +218,35 @@ class MainActivity : FlutterActivity() {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) wasSmall = true
         pipChannel?.invokeMethod("changed", isInPictureInPictureMode)
+        // (newer Androids stop the activity first, and leave the small window after)
+        if (!isInPictureInPictureMode && stopped) smallWindowClosed()
     }
 
-    // the small window closed with its ✕: the activity stops without coming back
+    override fun onStart() {
+        super.onStart()
+        stopped = false
+    }
+
+    override fun onResume() {
+        super.onResume()
+        wasSmall = false
+    }
+
     override fun onStop() {
         super.onStop()
-        if (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode.not()) pipChannel?.invokeMethod("stopped", null)
+        stopped = true
+        // (in the small window still: the screen went off over it)
+        if (Build.VERSION.SDK_INT < 26 || isInPictureInPictureMode) return
+        if (wasSmall) smallWindowClosed() else pipChannel?.invokeMethod("stopped", null)
+    }
+
+    /** The small window closed: the movie is closed (the screen going off is only a pause). */
+    private fun smallWindowClosed() {
+        if (!wasSmall) return
+        wasSmall = false
+        val awake = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        pipChannel?.invokeMethod(if (awake) "closed" else "stopped", null)
     }
 }

@@ -10,6 +10,7 @@ import '../app.dart';
 import '../theme.dart';
 import '../window_frame.dart';
 import 'player_page.dart';
+import 'stream_proxy.dart';
 
 /// What a player window is started with (on its command line, as base64 JSON).
 class PlayerArgs {
@@ -109,6 +110,8 @@ class PlayerWindows {
     unawaited(p.stderr.drain<void>());
     unawaited(p.exitCode.then((_) {
       _open.remove(key);
+      // its 115 stream came through this process: what it still fetched goes with it
+      if (args.source.local) JavStreamProxy.instance.release(args.source.url);
       onClosed?.call();
       // the library window was closed while this one played: now it can go
       if (_mainClosing && _open.isEmpty) _quit();

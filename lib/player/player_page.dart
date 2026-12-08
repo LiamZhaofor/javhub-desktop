@@ -143,6 +143,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   Duration _savedAt = Duration.zero;
   bool _resumeDone = false; // no saving before the old position was read
 
+  /// The loopback URL of this page's 115 stream (its proxy session), and whether the
+  /// movie was closed already ([_leave]).
+  String? _proxied;
+  bool _left = false;
+
   final _panel = ValueNotifier<_Panel?>(null);
   final _fit = ValueNotifier<BoxFit>(BoxFit.contain);
   final _hwdec = ValueNotifier<bool>(true);
@@ -194,6 +199,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         title: widget.title,
         subtitle: widget.code.isEmpty ? 'JavHub' : '${widget.code} · JavHub',
         onCommand: _systemCommand,
+        onClosed: _smallWindowClosed,
       )..start();
       _android!.inSmallWindow.addListener(_onSmallWindow);
       unawaited(_loadArtwork());
@@ -224,6 +230,17 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
           if (ms != null) unawaited(_player.seek(Duration(milliseconds: ms)));
         }
     }
+  }
+
+  /// The small window closed with its ✕ (or swiped away): the movie is closed, as with
+  /// back - not just paused, which left mpv filling its buffer from the network out of sight.
+  void _smallWindowClosed() {
+    unawaited(_leave());
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    final nav = Navigator.of(context);
+    if (route != null && route.isActive) nav.popUntil((r) => r == route); // (its fullscreen too)
+    unawaited(nav.maybePop());
   }
 
   void _onSmallWindow() {
@@ -342,6 +359,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     if (_testAccel && Platform.environment['JAVHUB_AB'] != null) {
       await _tools.setProperty('audio-buffer', Platform.environment['JAVHUB_AB']!);
     }
+    if (_left) return; // closed already
 
     _subs.add(_player.stream.error.listen((e) {
       if (mounted) _tools.toast('播放出错: $e');
@@ -379,13 +397,19 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       setState(() => _status = '正在连接 115…');
       final local = await JavStreamProxy.instance.wrap(url, headers: App.api.authHeaders);
       if (local != url) {
+        if (_left) {
+          // closed while it was got ready
+          JavStreamProxy.instance.release(local);
+          return;
+        }
+        _proxied = local;
         url = local;
         headers = const {}; // loopback: no login needed
       }
     }
     final (start, from) = await startAt;
     trace('start position $start');
-    if (!mounted) return;
+    if (!mounted || _left) return;
     setState(() => _status = '正在缓冲…');
     try {
       await _player.open(Media(url, httpHeaders: headers, start: start > 0 ? Duration(seconds: start) : null));
@@ -438,26 +462,45 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   bool _closing = false;
 
-  /// Gone at once: the window hides, the position is saved (a moment at most), and the
-  /// process ends - tearing the engine and mpv down in order took seconds (a stream
-  /// waiting on the network) and on Linux crashed the engine.
+  /// Gone at once: the window hides, the stream stops, the position is saved (a moment at
+  /// most), and the process ends - tearing the engine and mpv down in order took seconds (a
+  /// stream waiting on the network) and on Linux crashed the engine.
   Future<void> _closeWindow() async {
     if (_closing) return;
     _closing = true;
     unawaited(windowManager.hide());
-    unawaited(_player.pause().catchError((_) {}));
-    if (_resumeDone) await _savePosition().timeout(const Duration(milliseconds: 1500), onTimeout: () {});
+    await _leave().timeout(const Duration(milliseconds: 1500), onTimeout: () {});
     exit(0);
+  }
+
+  /// The movie is closed (back, the window's ✕, the small window's ✕): where it was is
+  /// saved, and the stream stops now - mpv's reading and the proxy's requests to the CDN
+  /// (a pause, or waiting for the page or the player to be torn down, left them
+  /// downloading on). Once; the save to wait for.
+  Future<void> _leave() {
+    if (_left) return Future.value();
+    _left = true;
+    // (taken before the player lets go of the file: that resets its position and length)
+    final save = _resumeDone ? _savePosition(at: _lastPos, length: _player.state.duration) : Future<void>.value();
+    for (final s in _subs) {
+      unawaited(s.cancel());
+    }
+    _subs.clear();
+    unawaited(_player.stop().catchError((_) {}));
+    final proxied = _proxied;
+    if (proxied != null) JavStreamProxy.instance.release(proxied);
+    _android?.stop(); // (the notification, 流体云 and the small window go with it)
+    return save;
   }
 
   static String get _device => platformName;
 
   /// Where to resume next time (also saved during playback: closing the window
   /// skips dispose()).
-  Future<void> _savePosition() async {
+  Future<void> _savePosition({Duration? at, Duration? length}) async {
     if (_testAccel) return; // (a test build: the real app's settings file is not its to write)
-    final pos = _lastPos.inSeconds;
-    final duration = _player.state.duration.inSeconds;
+    final pos = (at ?? _lastPos).inSeconds;
+    final duration = (length ?? _player.state.duration).inSeconds;
     // (a player window leaves the settings file to the main window: two processes
     // writing it would undo each other's changes; JavHub keeps the position)
     if (!widget.windowed) {
@@ -479,14 +522,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   @override
   void dispose() {
-    if (_resumeDone) unawaited(_savePosition());
+    unawaited(_leave());
     if (widget.windowed) windowManager.removeListener(this);
     _rightHold?.cancel();
     _statsTimer?.cancel();
     _hoverIdle?.cancel();
-    for (final s in _subs) {
-      unawaited(s.cancel());
-    }
     _tools.dispose();
     unawaited(_player.dispose());
     for (final n in [_panel, _fit, _hwdec, _stats, _statsText, _hoverX, _dragF]) {
@@ -1238,20 +1278,26 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   @override
   Widget build(BuildContext context) {
     if (!isDesktop) {
-      return Scaffold(
-        backgroundColor: Colors.black,
-        body: Video(
-          controller: _video,
-          controls: _controls,
-          subtitleViewConfiguration: const SubtitleViewConfiguration(
-            style: TextStyle(
-              fontSize: 30,
-              height: 1.35,
-              color: Colors.white,
-              fontWeight: FontWeight.w600,
-              shadows: [Shadow(blurRadius: 4), Shadow(blurRadius: 8), Shadow(offset: Offset(1, 1), blurRadius: 2)],
+      // back: the stream stops as the page starts going, not once it is gone
+      return PopScope(
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) unawaited(_leave());
+        },
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: Video(
+            controller: _video,
+            controls: _controls,
+            subtitleViewConfiguration: const SubtitleViewConfiguration(
+              style: TextStyle(
+                fontSize: 30,
+                height: 1.35,
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+                shadows: [Shadow(blurRadius: 4), Shadow(blurRadius: 8), Shadow(offset: Offset(1, 1), blurRadius: 2)],
+              ),
+              padding: EdgeInsets.fromLTRB(24, 0, 24, 28),
             ),
-            padding: EdgeInsets.fromLTRB(24, 0, 24, 28),
           ),
         ),
       );

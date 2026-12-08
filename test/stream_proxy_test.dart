@@ -535,6 +535,103 @@ void main() {
     }
   });
 
+  test('when the player hangs up (the movie was closed), the downloading stops: nothing is let run on', () async {
+    final data = _file();
+    final cdn = await _FakeCdn.start(data);
+    final gw = await _gateway(cdn, [], size: data.length);
+    final proxy = JavStreamProxy(chunkSize: 1 << 20, userAgent: _ua, isCloud: (u) => u.port == cdn.server.port);
+    try {
+      final local = await proxy.wrap('http://127.0.0.1:${gw.port}/play/ol/115/cloud/x.mp4');
+      await Future<void>.delayed(const Duration(milliseconds: 300)); // the start (asked for by the page) is here
+      cdn.trickle = const Duration(milliseconds: 80); // ~0.8 MB/s: a chunk takes ~1.3 s
+      final client = HttpClient();
+      final req = await client.getUrl(Uri.parse(local));
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=5000000-');
+      final res = await req.close();
+      final got = Completer<void>();
+      final sub = res.listen((_) {
+        if (!got.isCompleted) got.complete();
+      }, onError: (_) {});
+      await got.future;
+      expect(cdn.active, greaterThan(0));
+      // mpv hangs up
+      await sub.cancel();
+      client.close(force: true);
+      final watch = Stopwatch()..start();
+      while (cdn.active > 0 && watch.elapsed < const Duration(seconds: 3)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      // (mpv gets 0.3 s to come back - a seek opens its next connection first - then all of it
+      // is dropped, even a request about to end: nobody would read it)
+      expect(watch.elapsed, lessThan(const Duration(milliseconds: 800)));
+      expect(proxy.activeUpstream, 0);
+      final requests = cdn.requests;
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(cdn.requests, requests); // and nothing new is asked for
+    } finally {
+      await proxy.close();
+      await gw.close(force: true);
+      await cdn.server.close();
+    }
+  });
+
+  test('a closed movie is released: its requests to the CDN end at once, mpv still connected or not', () async {
+    final data = _file();
+    final cdn = await _FakeCdn.start(data);
+    final gw = await _gateway(cdn, [], size: data.length);
+    final proxy = JavStreamProxy(chunkSize: 1 << 20, userAgent: _ua, isCloud: (u) => u.port == cdn.server.port);
+    try {
+      final local = await proxy.wrap('http://127.0.0.1:${gw.port}/play/ol/115/cloud/x.mp4');
+      cdn.trickle = const Duration(milliseconds: 80);
+      final client = HttpClient();
+      final req = await client.getUrl(Uri.parse(local));
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+      final res = await req.close();
+      final got = Completer<void>();
+      final ended = Completer<void>();
+      res.listen((_) {
+        if (!got.isCompleted) got.complete();
+      }, onDone: () {
+        if (!ended.isCompleted) ended.complete();
+      }, onError: (_) {
+        if (!ended.isCompleted) ended.complete();
+      }, cancelOnError: true);
+      await got.future;
+      expect(proxy.activeUpstream, greaterThan(0));
+      // someone else's URL: nothing happens
+      proxy.release('http://192.0.2.1/s/1/x.mp4');
+      proxy.release('not a url');
+      expect(proxy.activeUpstream, greaterThan(0));
+      // the player closed the movie (mpv is torn down after)
+      proxy.release(local);
+      expect(proxy.activeUpstream, 0);
+      await ended.future.timeout(const Duration(seconds: 2)); // mpv's read ends
+      final watch = Stopwatch()..start();
+      while (cdn.active > 0 && watch.elapsed < const Duration(seconds: 2)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(cdn.active, 0);
+      expect(watch.elapsed, lessThan(const Duration(milliseconds: 300)));
+      client.close(force: true);
+      // and it is gone (playing again goes through wrap)
+      final again = HttpClient();
+      try {
+        final r = await (await again.getUrl(Uri.parse(local))).close();
+        expect(r.statusCode, HttpStatus.notFound);
+        await r.drain<void>();
+      } finally {
+        again.close(force: true);
+      }
+      final requests = cdn.requests;
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(cdn.requests, requests);
+    } finally {
+      await proxy.close();
+      await gw.close(force: true);
+      await cdn.server.close();
+    }
+  });
+
   test('where an MP4 keeps its index', () {
     Uint8List box(String type, int size, {bool large = false}) {
       final b = BytesBuilder();
