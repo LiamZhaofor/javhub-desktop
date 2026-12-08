@@ -8,6 +8,7 @@ import '../models.dart';
 import '../platform.dart';
 import '../widgets.dart';
 import 'dest_picker.dart';
+import 'reviews.dart';
 
 const _subPolicies = {'': '字幕默认', 'prefer': '优先中字', 'require': '只要中字', 'ignore': '不看字幕'};
 
@@ -417,6 +418,8 @@ class SearchPageState extends State<SearchPage> {
             ),
           ),
         ),
+        // JavDB's rating and short reviews, to help decide
+        if (d.found) Padding(padding: const EdgeInsets.fromLTRB(4, 18, 4, 8), child: JavdbReviewsSection(key: ValueKey(d.code), code: d.code)),
       ],
     );
   }

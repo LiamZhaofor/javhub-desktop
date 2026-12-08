@@ -8,6 +8,7 @@ import '../models.dart';
 import '../platform.dart';
 import '../widgets.dart';
 import 'detail.dart';
+import 'ltx.dart';
 
 const _categories = ['有码', '无码', '素人', 'FC2'];
 const _sorts = {'mtime': '最近入库', 'date': '发行日期', 'code': '番号', 'actor': '演员', 'rating': '我的评分'};
@@ -43,6 +44,7 @@ class LibraryPageState extends State<LibraryPage> {
   String _sub = ''; // '' | 1 | 0
   String _sort = 'mtime';
   String _mark = ''; // '' | fav | unwatched | watched | rated
+  String _ltx = ''; // '' | yes | todo (switch / other): with an LTX mirror
   final _scroll = ScrollController();
 
   /// Back to the top (片库 tapped again on a phone).
@@ -73,6 +75,7 @@ class LibraryPageState extends State<LibraryPage> {
       _where = p.getString('lib.where') ?? '';
       _sub = p.getString('lib.sub') ?? '';
       _mark = p.getString('lib.mark') ?? '';
+      _ltx = p.getString('lib.ltx') ?? '';
     });
   }
 
@@ -82,6 +85,7 @@ class LibraryPageState extends State<LibraryPage> {
     await p.setString('lib.where', _where);
     await p.setString('lib.sub', _sub);
     await p.setString('lib.mark', _mark);
+    await p.setString('lib.ltx', _ltx);
   }
 
   void setQuery(String q) {
@@ -113,7 +117,12 @@ class LibraryPageState extends State<LibraryPage> {
     final q = _q.text.trim();
     return _all
         .where(
-          (it) => (_where.isEmpty || (_where == 'cloud') == it.cloud) && (_sub.isEmpty || (_sub == '1') == it.chineseSub) && _markOk(it, _mark) && it.matches(q),
+          (it) =>
+              (_where.isEmpty || (_where == 'cloud') == it.cloud) &&
+              (_sub.isEmpty || (_sub == '1') == it.chineseSub) &&
+              _markOk(it, _mark) &&
+              (_ltx.isEmpty || (_ltx == 'yes' ? it.ltx == 'yes' : it.ltx == 'switch' || it.ltx == 'other')) &&
+              it.matches(q),
         )
         .toList();
   }
@@ -141,7 +150,7 @@ class LibraryPageState extends State<LibraryPage> {
     final p = Palette.of(context);
     final base = _base();
     final view = _view(base);
-    final filtered = _q.text.isNotEmpty || _where.isNotEmpty || _sub.isNotEmpty || _mark.isNotEmpty || _cat.isNotEmpty;
+    final filtered = _q.text.isNotEmpty || _where.isNotEmpty || _sub.isNotEmpty || _mark.isNotEmpty || _ltx.isNotEmpty || _cat.isNotEmpty;
     final unscraped = _all.where((it) => it.unscraped).length;
     final header = PageHeader(
       title: '片库',
@@ -225,6 +234,14 @@ class LibraryPageState extends State<LibraryPage> {
             onChanged: (v) => _set(() => _sub = v),
           ),
           SelectBox<String>(value: _mark, icon: Icons.bookmark_border_rounded, options: _marks, onChanged: (v) => _set(() => _mark = v)),
+          // only with an LTX mirror (设置 → LTX 镜像)
+          if (_ltx.isNotEmpty || _all.any((it) => it.ltx.isNotEmpty))
+            SelectBox<String>(
+              value: _ltx,
+              icon: Icons.verified_outlined,
+              options: const {'': 'LTX 不限', 'yes': 'LTX 版本', 'todo': '可换成 LTX'},
+              onChanged: (v) => _set(() => _ltx = v),
+            ),
           SelectBox<String>(value: _sort, icon: Icons.sort_rounded, options: _sorts, onChanged: (v) => _set(() => _sort = v)),
           // movies without a cover or data: one click shows just them (as the web's link)
           if (unscraped > 0 && _mark != 'unscraped')
@@ -233,7 +250,7 @@ class LibraryPageState extends State<LibraryPage> {
               child: TextButton.icon(
                 onPressed: () => _set(() {
                   _q.clear();
-                  _where = _sub = _cat = '';
+                  _where = _sub = _cat = _ltx = '';
                   _mark = 'unscraped';
                 }),
                 style: TextButton.styleFrom(foregroundColor: _warn),
@@ -245,7 +262,7 @@ class LibraryPageState extends State<LibraryPage> {
             TextButton.icon(
               onPressed: () => _set(() {
                 _q.clear();
-                _where = _sub = _cat = _mark = '';
+                _where = _sub = _cat = _mark = _ltx = '';
               }),
               icon: const Icon(Icons.filter_alt_off_outlined, size: 16),
               label: const Text('清除筛选'),
@@ -274,6 +291,7 @@ class LibraryPageState extends State<LibraryPage> {
         subtitle: it.shortTitle,
         badges: [
           if (it.chineseSub) const Badge2('中字'),
+          if (it.ltx == 'yes') const Badge2('LTX', color: ltxPurple),
           if (it.cloud) const Badge2('115', color: badgeBlue),
           if (it.category.isNotEmpty && it.category != '有码') Badge2(it.category, color: badgeDark),
           if (it.leak) const Badge2('流出', color: badgeDark),

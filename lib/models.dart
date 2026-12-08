@@ -44,6 +44,7 @@ class LibraryItem {
     this.rating = 0,
     this.watched = false,
     this.watchedSet = false,
+    this.ltx = '',
   });
 
   factory LibraryItem.fromJson(Map<String, dynamic> j) => LibraryItem(
@@ -77,6 +78,7 @@ class LibraryItem {
     rating: _i(j['rating']),
     watched: _b(j['watched']),
     watchedSet: _b(j['watched_set']),
+    ltx: _s(j['ltx']),
   );
 
   final String id;
@@ -113,6 +115,10 @@ class LibraryItem {
 
   /// How far it was watched, on any device (home page).
   final Progress? progress;
+
+  /// Against one's LTX mirror: yes (the LTX version), switch / other (can be switched to /
+  /// replaced by it), pending, unknown; '' when the mirror does not have the movie.
+  final String ltx;
 
   // My marks, shared by every copy with this code; changed in place when set.
   bool fav;
@@ -410,6 +416,85 @@ class Recs {
   double get ts => _d(j['ts']);
   String get error => _s(j['error']);
   Map<String, dynamic> get basis => _m(j['basis']);
+}
+
+/// One's LTX mirror (设置 → LTX 镜像) and how the library stands against it.
+class LtxStatus {
+  LtxStatus(this.j);
+
+  final Map<String, dynamic> j;
+  String get url => _s(j['url']);
+  bool get tokenSet => _b(j['token_set']);
+  bool get auto => _b(j['auto']);
+  bool get nfo => j['nfo'] == null || _b(j['nfo']);
+  int get daily => _i(j['daily']);
+  Map<String, dynamic> get mirror => _m(j['mirror']);
+
+  /// Read fine the last time (or not read yet).
+  bool get mirrorOk => mirror['ok'] != false;
+  String get error => _s(mirror['error']);
+  double get syncedAt => _d(mirror['synced_at']);
+  int get mirrorCount => _i(mirror['count']);
+  String get updated => _s(mirror['updated']);
+
+  /// How many library movies are in this state (yes, switch, other, pending, unknown).
+  int count(String state) => _i(_m(j['counts'])[state]);
+  int get inLibrary => _i(j['in_library']);
+  bool get busy => _b(j['busy']);
+}
+
+/// A library movie the LTX mirror has.
+class LtxRow {
+  LtxRow(this.j);
+
+  final Map<String, dynamic> j;
+  String get id => _s(j['id']);
+  String get code => _s(j['code']);
+  String get folder => _s(j['folder']);
+  String get title => _s(j['title']);
+  bool get cloud => _b(j['cloud']);
+  String get state => _s(j['state']);
+  List<int> get sizes => [for (final s in (j['sizes'] as List? ?? const [])) _i(s)];
+
+  /// The LTX release (替换 downloads it / the one it is): {name, size, kind}.
+  Map<String, dynamic>? get release => j['release'] is Map ? _m(j['release']) : null;
+
+  /// A download of it under way: {id, status, progress}.
+  Map<String, dynamic>? get job => j['job'] is Map ? _m(j['job']) : null;
+}
+
+/// A movie's JavDB rating, votes and short reviews (the reviews with the JavDB login of
+/// 设置 → JavDB; in simplified Chinese).
+class JavdbReviews {
+  JavdbReviews(this.j);
+
+  final Map<String, dynamic> j;
+  bool get found => _b(j['found']);
+  String get url => _s(j['url']);
+  double get rating => _d(j['rating']);
+  int get votes => _i(j['votes']);
+
+  /// How many short reviews it has; null: not known.
+  int? get count => j['count'] == null ? null : _i(j['count']);
+
+  /// none (no login set), ok, expired (JavDB wants a new login), blocked (for a while), error.
+  String get login => _s(j['login']);
+  String get error => _s(j['error']);
+
+  /// [items] are those read before (the login has gone since).
+  bool get stale => _b(j['stale']);
+  List<JavdbReview> get items => [for (final r in (j['items'] as List? ?? const [])) if (r is Map) JavdbReview(r.cast<String, dynamic>())];
+}
+
+class JavdbReview {
+  JavdbReview(this.j);
+
+  final Map<String, dynamic> j;
+  String get user => _s(j['user']);
+  int get stars => _i(j['stars']);
+  String get date => _s(j['date']);
+  String get text => _s(j['text']);
+  int get likes => _i(j['likes']);
 }
 
 class Wish {

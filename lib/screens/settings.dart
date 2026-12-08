@@ -10,6 +10,8 @@ import '../player/settings.dart';
 import '../widgets.dart' show NetImage, toast;
 import '../theme.dart';
 import '../updater.dart';
+import 'ltx.dart';
+import 'reviews.dart';
 
 const appVersion = '0.5.13';
 
@@ -125,6 +127,8 @@ class SettingsPage extends StatelessWidget {
                       ),
                     ),
                 ]),
+                section('LTX 镜像', [const LtxTile()]),
+                section('JavDB 短评', [const JavdbLoginTile()]),
                 section('已屏蔽的影片', [const _BlockedList()]),
                 section('关于', [
                   FutureBuilder<(String, int)>(

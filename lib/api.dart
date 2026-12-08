@@ -318,6 +318,42 @@ class JavHubApi {
 
   Future<Home> home() async => Home.fromJson(await get('/api/home'));
 
+  /// A movie's JavDB rating, votes and short reviews.
+  Future<JavdbReviews> reviews(String code, {bool refresh = false}) async =>
+      JavdbReviews(await get('/api/reviews/${Uri.encodeComponent(code)}', refresh ? {'refresh': '1'} : null));
+
+  // ---------------- LTX versions (one's own mirror) ----------------
+
+  Future<LtxStatus> ltx() async => LtxStatus(await get('/api/ltx'));
+
+  /// {url, token, auto, nfo, daily}: a token left out is kept, '' clears it.
+  Future<LtxStatus> setLtx(Map<String, Object?> body) async => LtxStatus(await _put('/api/ltx', body));
+
+  /// Reads a mirror without keeping anything (the saved address / token when null):
+  /// {ok, count, pages, in_library, sample, problems} or {ok: false, error}.
+  Future<Map<String, dynamic>> testLtx({String? url, String? token}) => post('/api/ltx/test', {'url': url, 'token': token});
+
+  /// Reads the mirror now, then tags (and, with 自动替换, switches / replaces).
+  Future<LtxStatus> syncLtx() async => LtxStatus(await post('/api/ltx/sync'));
+
+  Future<List<LtxRow>> ltxItems([String? state]) async {
+    final d = await get('/api/ltx/items', state == null ? null : {'state': state});
+    return [for (final r in (d['items'] as List? ?? const [])) if (r is Map) LtxRow(r.cast<String, dynamic>())];
+  }
+
+  /// 切换 / 替换 these library movies (or all that can be): {done: [{id, code, action: switch |
+  /// replace | running, job}], errors: [{id, code, error}], …the status}.
+  Future<Map<String, dynamic>> ltxApply({List<String>? ids, bool all = false}) =>
+      post('/api/ltx/apply', all ? {'all': true} : {'ids': ids ?? const <String>[]});
+
+  /// The JavDB login the short reviews are read with: {cookie_set, status: none | unchecked |
+  /// ok | expired, checked_at} (never the cookie itself).
+  Future<Map<String, dynamic>> javdbLogin() => get('/api/settings/javdb');
+
+  /// Keeps one's JavDB login (its Cookie) and tries it at once.
+  Future<Map<String, dynamic>> setJavdbCookie(String cookie) => _put('/api/settings/javdb', {'cookie': cookie});
+  Future<Map<String, dynamic>> clearJavdbCookie() => delete('/api/settings/javdb');
+
   /// A home page row in full, for a page of its own: 'recent' (the whole history), 'picks'
   /// (today's first, then more of the library to one's taste), 'latest' (newest first).
   Future<List<LibraryItem>> homeShelf(String shelf) async => parseLibrary((await get('/api/home/$shelf'))['items']);

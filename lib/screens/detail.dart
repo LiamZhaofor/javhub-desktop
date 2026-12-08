@@ -14,6 +14,8 @@ import '../player/player_window.dart';
 import '../player/stream_proxy.dart';
 import '../widgets.dart';
 import 'actor.dart';
+import 'ltx.dart';
+import 'reviews.dart';
 
 /// Opens a movie's page; its actress / tag links filter the library, 查找其它版本 searches.
 Future<void> openDetail(BuildContext context, LibraryItem it, {Object? heroTag}) => Navigator.of(context).push(MaterialPageRoute(
@@ -229,6 +231,45 @@ class _DetailPageState extends State<DetailPage> {
     if (it.watchedSet) TextButton(onPressed: () => _mark({'watched': null}), child: const Text('恢复自动')),
   ]);
 
+  // ---------------- LTX: 切换 / 替换 ----------------
+  bool _ltxBusy = false;
+  String? _ltxNote;
+
+  Future<void> _ltxGo() async {
+    final sw = it.ltx == 'switch';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(sw ? '切换到 LTX 版本？' : '替换成 LTX 版本？'),
+        content: Text(sw
+            ? 'LTX 版本已经在片库里。不下载，把这一份（${it.folder}）移出片库：${it.cloud ? '115 上的文件不删除。' : 'NAS 上的文件夹移到 .trash。'}'
+            : '下载 LTX 版本，下载好后替换掉这一份（${it.cloud ? '旧版本移出片库，115 上的文件不删除' : 'NAS 上的旧文件会被替换'}）。进度在「任务」页。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: Text(sw ? '切换' : '替换')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _ltxBusy = true);
+    try {
+      final r = await App.api.ltxApply(ids: [it.id]);
+      if (!mounted) return;
+      toast(context, ltxApplyMessage(r));
+      final done = [for (final d in (r['done'] as List? ?? const [])) if (d is Map && d['id'] == it.id) d['action']];
+      if (done.contains('switch')) {
+        Shell.refresh();
+        Navigator.of(context).maybePop();
+      } else if (done.isNotEmpty) {
+        setState(() => _ltxNote = '正在替换成 LTX 版本（进度见「任务」页）');
+      }
+    } catch (e) {
+      if (mounted) toast(context, '$e');
+    } finally {
+      if (mounted) setState(() => _ltxBusy = false);
+    }
+  }
+
   // ---------------- fixing the movie ----------------
   Future<void> _manage(String act) async {
     Object? body;
@@ -341,6 +382,7 @@ class _DetailPageState extends State<DetailPage> {
       if (it.category.isNotEmpty) (Icons.category_outlined, [it.category, if (it.leak) '流出'].join(' · ')),
       if (it.chineseSub) (Icons.subtitles_outlined, '中文字幕'),
       it.cloud ? (Icons.cloud_outlined, '115 网盘') : (Icons.storage_outlined, 'NAS · ${fmtSize(it.size)}'),
+      if (it.ltx.isNotEmpty) (Icons.verified_outlined, _ltxNote ?? ltxStateLabel(it.ltx)),
     ];
     return Scaffold(
       body: CustomScrollView(
@@ -456,6 +498,12 @@ class _DetailPageState extends State<DetailPage> {
                                 icon: const Icon(Icons.travel_explore_rounded, size: 18),
                                 label: const Text('查找其它版本'),
                               ),
+                              if (ltxActionLabel(it.ltx) != null && _ltxNote == null)
+                                OutlinedButton.icon(
+                                  onPressed: _ltxBusy ? null : _ltxGo,
+                                  icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                                  label: Text(ltxActionLabel(it.ltx)!),
+                                ),
                             ]),
                             const SizedBox(height: 24),
                             if (it.actors.isNotEmpty) _section('演员', [for (final a in it.actors) _chip(a, icon: Icons.person_outline, onTap: () => openActor(context, a))]),
@@ -511,6 +559,11 @@ class _DetailPageState extends State<DetailPage> {
                 ]),
               ),
             ),
+          // JavDB's rating and short reviews
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(isCompact(context) ? 12 : 32, 0, isCompact(context) ? 12 : 32, 40),
+            sliver: SliverToBoxAdapter(child: JavdbReviewsSection(code: it.code)),
+          ),
         ],
       ),
     );
