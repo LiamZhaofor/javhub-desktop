@@ -250,7 +250,7 @@ class _LtxPageState extends State<LtxPage> {
       if (ok != true) return;
     }
     await _run(() async {
-      final r = await _api.ltxApply(ids: id == null ? null : [id], all: id == null);
+      final r = await _api.ltxApply(ids: id == null ? null : [id], allOf: id == null ? state : null);
       if (!mounted) return;
       toast(context, ltxApplyMessage(r));
       setState(() => _s = LtxStatus(r));

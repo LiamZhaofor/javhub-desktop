@@ -111,7 +111,7 @@ void main() {
       expect(find.text('全部切换到 LTX 版本？'), findsOneWidget);
       await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('全部切换')));
       await tester.pumpAndSettle();
-      expect(calls, contains('POST /api/ltx/apply {"all":true}'));
+      expect(calls, contains('POST /api/ltx/apply {"all":true,"state":"switch"}')); // (that kind only)
       expect(find.text('已切换 1 部'), findsOneWidget);
       await tester.pump(const Duration(seconds: 5));
       expect(tester.takeException(), isNull);

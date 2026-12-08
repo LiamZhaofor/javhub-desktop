@@ -341,10 +341,11 @@ class JavHubApi {
     return [for (final r in (d['items'] as List? ?? const [])) if (r is Map) LtxRow(r.cast<String, dynamic>())];
   }
 
-  /// 切换 / 替换 these library movies (or all that can be): {done: [{id, code, action: switch |
-  /// replace | running, job}], errors: [{id, code, error}], …the status}.
-  Future<Map<String, dynamic>> ltxApply({List<String>? ids, bool all = false}) =>
-      post('/api/ltx/apply', all ? {'all': true} : {'ids': ids ?? const <String>[]});
+  /// 切换 / 替换 these library movies, or with [allOf] every one of that kind (switch | other -
+  /// one kind at a time): {done: [{id, code, action: switch | replace | running, job}],
+  /// errors: [{id, code, error}], …the status}.
+  Future<Map<String, dynamic>> ltxApply({List<String>? ids, String? allOf}) =>
+      post('/api/ltx/apply', allOf != null ? {'all': true, 'state': allOf} : {'ids': ids ?? const <String>[]});
 
   /// The JavDB login the short reviews are read with: {cookie_set, status: none | unchecked |
   /// ok | expired, checked_at} (never the cookie itself).
