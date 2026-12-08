@@ -293,6 +293,52 @@ void main() {
     }
   });
 
+  test("a seek right after another does not wait for the last place's requests to end", () async {
+    final data = Uint8List.fromList(List.generate(24 << 20, (i) => (i * 31 + (i >> 11)) & 0xff));
+    final cdn = await _FakeCdn.start(data);
+    cdn.delay = const Duration(milliseconds: 150); // a real CDN's time to first byte
+    cdn.trickle = const Duration(milliseconds: 28); // ~2 MB/s: a 1 MB chunk in ~0.45 s
+    final gw = await _gateway(cdn, [], size: data.length);
+    final proxy = JavStreamProxy(chunkSize: 1 << 20, userAgent: _ua, isCloud: (u) => u.port == cdn.server.port);
+    // mpv reading from [from]: how long its first byte took; it reads on until [stop], then hangs up
+    Future<Duration> read(String url, int from, Future<void> stop) async {
+      final client = HttpClient();
+      final watch = Stopwatch()..start();
+      final req = await client.getUrl(Uri.parse(url));
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$from-');
+      final res = await req.close();
+      final first = Completer<Duration>();
+      final sub = res.listen((_) {
+        if (!first.isCompleted) first.complete(watch.elapsed);
+      });
+      unawaited(stop.then((_) async {
+        await sub.cancel();
+        client.close(force: true);
+      }));
+      return first.future;
+    }
+
+    try {
+      final local = await proxy.wrap('http://127.0.0.1:${gw.port}/play/ol/115/cloud/seek.mp4');
+      final stops = [for (var i = 0; i < 3; i++) Completer<void>()];
+      await read(local, 0, stops[0].future);
+      await Future<void>.delayed(const Duration(milliseconds: 1500)); // (the connections get known)
+      // a seek far on, and as soon as it plays, another: the first one's two requests have
+      // just begun (~0.45 s to go). One of them makes room for the new place at once,
+      // instead of mpv waiting for it to end.
+      stops[0].complete();
+      await read(local, 12 << 20, stops[1].future);
+      stops[1].complete();
+      final took = await read(local, 20 << 20, stops[2].future);
+      stops[2].complete();
+      expect(took, lessThan(const Duration(milliseconds: 520))); // (waiting for one: ~0.65 s)
+    } finally {
+      await proxy.close();
+      await gw.close(force: true);
+      await cdn.server.close();
+    }
+  });
+
   test("JavHub's own 115 route goes through the proxy too", () async {
     final data = _file();
     final cdn = await _FakeCdn.start(data);

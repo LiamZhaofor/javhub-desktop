@@ -17,6 +17,7 @@ import '../theme.dart';
 import '../widgets.dart' show ImageStore;
 import 'stream_proxy.dart';
 import 'android_playback.dart';
+import 'jav_player.dart';
 import 'touch_controls.dart';
 import '../motion.dart';
 import '../window_frame.dart';
@@ -123,7 +124,8 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage> with WindowListener {
-  late final Player _player = Player(
+  // (a far jump on the seek bar goes to a keyframe: see JavPlayer)
+  late final JavPlayer _player = JavPlayer(
     configuration: PlayerConfiguration(
       title: widget.title,
       // desktop: mpv draws the subtitles itself (ASS styles kept); Android: Flutter

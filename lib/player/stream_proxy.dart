@@ -34,7 +34,8 @@ const javFreshHeader = 'X-Jav-Fresh';
 /// finish - what mpv now waits for goes on whichever brings it soonest - so the
 /// fast ones, done first and taken up most, stay; only one that would still
 /// take long, is stuck, or crawls is dropped (closing its connection, which
-/// frees 115's slot). Bytes go to mpv as they arrive, each checked to belong
+/// frees 115's slot), or - with a warm connection idle - one of the last place's
+/// that would bring the new place later than that connection would. Bytes go to mpv as they arrive, each checked to belong
 /// where it is put. A "pmt" refusal is waited out instead of reaching mpv,
 /// which would take it for the end of the file. The video still goes CDN ->
 /// this device; nothing passes through the NAS.
@@ -388,7 +389,8 @@ class JavStreamProxy {
       const ttfb = 220.0; // ms, for a new place in the file
       final full = s.transfers.length >= maxUpstream;
       final now = _cdn.idleRate(s.cdn) ?? s.rate ?? _typicalRate;
-      var best = full ? 1500.0 : ttfb + chunkSize / now;
+      final fresh = ttfb + chunkSize / now;
+      var best = full ? 1500.0 : fresh;
       for (final t in s.transfers) {
         // (one asked for after mpv came here is not waited for - waiting for those,
         // one after the other, mpv could wait for ever)
@@ -414,6 +416,27 @@ class JavStreamProxy {
           }
         }
         if (drop != null) _abort(drop);
+      } else if (soon != null && full && best > fresh + _keepConn && _cdn.hasIdle(s.cdn)) {
+        // Even the soonest brings it later than a new request on a warm connection idle
+        // now would: one of the last place's requests (a seek) makes room - 115 lets go of
+        // a dropped request at once - rather than mpv waiting for it to end (~0.3 s of a
+        // ~0.9 s seek). Keeping a connection is worth a little ([_keepConn]: each stays as
+        // fast as it is); with none warm, a new one may take seconds to open.
+        _Transfer? drop;
+        var most = -1.0;
+        for (final t in s.transfers) {
+          if (wanted(t.at)) continue;
+          var left = _msLeft(t) ?? double.infinity;
+          if (_fastConn(t)) left /= 2;
+          if (left > most) {
+            most = left;
+            drop = t;
+          }
+        }
+        if (drop != null) {
+          _abort(drop);
+          soon = null;
+        }
       }
     }
     for (final w in wants) {
@@ -503,6 +526,10 @@ class JavStreamProxy {
 
   /// The chunks after where a read begins (a seek) that go one per request.
   static const _seekChunks = 3;
+
+  /// What keeping a connection (rather than dropping its request for one idle) is worth, in
+  /// ms of mpv's waiting: each stays as fast as it is.
+  static const _keepConn = 150.0;
 
   /// [t] runs far slower than this file's requests usually do.
   bool _slow(_Transfer t) {
@@ -1388,6 +1415,9 @@ class _CdnClient {
   final _typical = <String, double>{};
 
   String _key(Uri url) => '${url.scheme}://${url.host}:${url.port}';
+
+  /// A connection to [url] is open and free.
+  bool hasIdle(Uri url) => _idle[_key(url)]?.isNotEmpty ?? false;
 
   /// What a request to [url] would get now: on the fastest idle connection, or
   /// (none) on a new one; null: no telling yet.

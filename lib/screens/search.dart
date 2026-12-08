@@ -92,7 +92,13 @@ class SearchPageState extends State<SearchPage> {
     try {
       final r = await App.api.search(code, subtitle: _policy, refresh: refresh);
       if (_backends == null) await _loadBackends();
-      if (mounted) setState(() => _result = r);
+      if (mounted) {
+        setState(() {
+          _result = r;
+          // in the library already: what is downloaded replaces it (unticked: kept beside it)
+          _replace = r.inLibrary.isNotEmpty;
+        });
+      }
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     } finally {
@@ -309,13 +315,13 @@ class SearchPageState extends State<SearchPage> {
                 onTap: () => _showSample(m.samples, i),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(6),
-                  child: AspectRatio(aspectRatio: 1.4, child: NetImage(App.api.image(m.samples[i]), decodeWidth: 300)),
+                  child: AspectRatio(aspectRatio: 1.4, child: NetImage(App.api.image(m.samples[i], width: 360), decodeWidth: 300)),
                 ),
               ),
             ),
           ),
         if (d.inLibrary.isNotEmpty)
-          _notice('📁 片库已有：${d.inLibrary.map((i) => i.folder + (i.chineseSub ? ' (中字)' : '')).join('，')} —— 下载会另存为新版本，勾选「替换」则覆盖。'),
+          _notice('📁 片库已有：${d.inLibrary.map((i) => i.folder + (i.chineseSub ? ' (中字)' : '')).join('，')} —— 已自动勾选「替换片库已有」，下载好后替换掉它；取消勾选则另存为新版本。'),
         if (d.activeJob != null) _notice('⏳ 已有进行中的任务（${jobStatusText[d.activeJob!['status']] ?? d.activeJob!['status']}），见「任务」页。'),
         const SizedBox(height: 8),
         Card(

@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'jav_player.dart';
 import 'settings.dart';
 import 'stream_proxy.dart' show trace;
 
@@ -261,11 +262,7 @@ class JavPlayerTools extends ChangeNotifier {
   /// a seek into one of them needs no network.
   Future<List<(double, double)>> cachedRanges() async {
     try {
-      final j = jsonDecode(await getProperty('demuxer-cache-state'));
-      return [
-        for (final r in (j['seekable-ranges'] as List? ?? const []))
-          ((r['start'] as num).toDouble(), (r['end'] as num).toDouble()),
-      ];
+      return JavPlayer.parseRanges(await getProperty('demuxer-cache-state'));
     } catch (_) {
       return const [];
     }
@@ -322,7 +319,9 @@ class JavPlayerTools extends ChangeNotifier {
     _lastTarget = target;
     _lastSeekAt = DateTime.now();
     trace('seek to ${target.inMilliseconds} ms');
-    unawaited(player.seek(target));
+    // (a step lands where it says, never on a keyframe before)
+    final p = player;
+    unawaited(p is JavPlayer ? p.exactSeek(target) : p.seek(target));
   }
 
   // ---------------- subtitles ----------------

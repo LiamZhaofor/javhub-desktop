@@ -114,7 +114,8 @@ class JavHubApi {
   );
 
   /// A picture from a movie site, through JavHub (they check the referer).
-  String image(String remote) => url('/api/img', {'u': remote});
+  /// A movie site's picture through JavHub (kept there); [width] asks for a small JPEG.
+  String image(String remote, {int? width}) => url('/api/img', {'u': remote, if (width != null) 'w': '$width'});
 
   Future<void> restore() async {
     final p = await SharedPreferences.getInstance();
@@ -299,6 +300,13 @@ class JavHubApi {
     return Job.fromJson(d['job'] as Map<String, dynamic>);
   }
 
+  /// The movies in the library with the 番号 [code] - or, without one, the 番号 in [link]'s file
+  /// name: (that 番号, '' when none was recognised; them).
+  Future<(String, List<LibraryItem>)> lookupLibrary({String code = '', String link = ''}) async {
+    final d = await get('/api/library/lookup', {'code': code, 'link': link});
+    return ('${d['code'] ?? ''}', parseLibrary(d['in_library']));
+  }
+
   Future<List<Job>> jobs() async =>
       ((await get('/api/jobs', {'limit': '80'}))['jobs'] as List? ?? []).map((j) => Job.fromJson(j as Map<String, dynamic>)).toList();
 
@@ -309,6 +317,14 @@ class JavHubApi {
   // ---------------- home / previews ----------------
 
   Future<Home> home() async => Home.fromJson(await get('/api/home'));
+
+  /// A home page row in full, for a page of its own: 'recent' (the whole history), 'picks'
+  /// (today's first, then more of the library to one's taste), 'latest' (newest first).
+  Future<List<LibraryItem>> homeShelf(String shelf) async => parseLibrary((await get('/api/home/$shelf'))['items']);
+
+  /// 每日新片推荐 in full: today's first, then the other recommendations.
+  Future<List<Rec>> homeRecs() async =>
+      [for (final r in (await get('/api/home/recs'))['items'] as List? ?? const []) if (r is Map) Rec(r.cast<String, dynamic>())];
 
   Future<Map<int, Progress>> progress(String id) async =>
       parseProgress(await get('/api/progress/${Uri.encodeComponent(id)}'));

@@ -203,6 +203,14 @@ class _AddLinkDialogState extends State<AddLinkDialog> {
   bool _busy = false;
   String? _error;
 
+  /// The movie already in the library (by the 番号 typed, or the link's file name): 替换 is
+  /// ticked by itself - unless it was set by hand.
+  String _haveCode = '';
+  List<LibraryItem> _have = const [];
+  bool _replaceTouched = false;
+  Timer? _lookupTimer;
+  int _lookups = 0;
+
   @override
   void initState() {
     super.initState();
@@ -211,16 +219,43 @@ class _AddLinkDialogState extends State<AddLinkDialog> {
 
   @override
   void dispose() {
+    _lookupTimer?.cancel();
     _link.dispose();
     _code.dispose();
     super.dispose();
+  }
+
+  void _lookupSoon() {
+    _lookupTimer?.cancel();
+    _lookupTimer = Timer(const Duration(milliseconds: 350), () => unawaited(_lookup()));
+  }
+
+  Future<void> _lookup() async {
+    final code = _code.text.trim(), link = _link.text.trim(), n = ++_lookups;
+    var found = ('', const <LibraryItem>[]);
+    if (code.isNotEmpty || linkKind(link).isNotEmpty) {
+      try {
+        found = await _api.lookupLibrary(code: code, link: link);
+      } catch (_) {
+        return;
+      }
+    }
+    if (!mounted || n != _lookups) return;
+    setState(() {
+      _haveCode = found.$1;
+      _have = found.$2;
+      if (!_replaceTouched) _replace = _have.isNotEmpty;
+    });
   }
 
   Future<void> _init() async {
     // a link just copied is what one came to add
     try {
       final clip = (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim() ?? '';
-      if (mounted && _link.text.isEmpty && linkKind(clip).isNotEmpty) setState(() => _link.text = clip);
+      if (mounted && _link.text.isEmpty && linkKind(clip).isNotEmpty) {
+        setState(() => _link.text = clip);
+        _lookupSoon();
+      }
     } catch (_) {}
     try {
       final b = await _api.backends();
@@ -294,16 +329,29 @@ class _AddLinkDialogState extends State<AddLinkDialog> {
                   hintText: '粘贴磁力链接（magnet:?xt=urn:btih:…）或 ed2k 链接（ed2k://|file|…）',
                   border: OutlineInputBorder(),
                 ),
-                onChanged: (_) => setState(() {
-                  _error = null;
-                  _fitDest();
-                }),
+                onChanged: (_) {
+                  setState(() {
+                    _error = null;
+                    _fitDest();
+                  });
+                  _lookupSoon();
+                },
               ),
               if (note != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(note, style: TextStyle(color: hint, fontSize: 12))),
+              if (_have.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    '📁 片库已有 $_haveCode：${_have.map((i) => i.folder + (i.chineseSub ? ' (中字)' : '')).join('，')}'
+                    '${_replaceTouched ? '' : ' —— 已自动勾选「替换片库已有」'}',
+                    style: TextStyle(color: Theme.of(context).colorScheme.primary, fontSize: 12),
+                  ),
+                ),
               const SizedBox(height: 12),
               TextField(
                 controller: _code,
                 decoration: const InputDecoration(labelText: '番号', hintText: '留空则从链接的文件名识别', border: OutlineInputBorder(), isDense: true),
+                onChanged: (_) => _lookupSoon(),
                 onSubmitted: (_) => _busy ? null : _submit(),
               ),
               const SizedBox(height: 14),
@@ -323,7 +371,14 @@ class _AddLinkDialogState extends State<AddLinkDialog> {
               const SizedBox(height: 10),
               Align(
                 alignment: Alignment.centerLeft,
-                child: FilterChip(label: const Text('替换片库已有'), selected: _replace, onSelected: (v) => setState(() => _replace = v)),
+                child: FilterChip(
+                  label: const Text('替换片库已有'),
+                  selected: _replace,
+                  onSelected: (v) => setState(() {
+                    _replace = v;
+                    _replaceTouched = true;
+                  }),
+                ),
               ),
               if (_error != null)
                 Padding(

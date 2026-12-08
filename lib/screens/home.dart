@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 
+import '../api.dart';
 import '../app.dart';
 import '../models.dart';
 import '../platform.dart';
@@ -58,6 +60,9 @@ class HomePageState extends State<HomePage> {
   }
 
   void _open(LibraryItem it) => openDetail(context, it).then((_) => reload());
+
+  /// A row's own page (its title or 全部).
+  void _more(HomeShelf shelf) => openHomeShelf(context, shelf).then((_) => reload());
 
   String _greeting() {
     final h = DateTime.now().hour;
@@ -130,6 +135,7 @@ class HomePageState extends State<HomePage> {
                 _Row(
                   title: '最近观看',
                   subtitle: '包括网页和 Emby 里看过的',
+                  onMore: () => _more(HomeShelf.recent),
                   height: 222,
                   children: [for (final it in home.recent) _WideCard(item: it, progress: _progress[it.id], onTap: () => _open(it))],
                 ),
@@ -137,6 +143,7 @@ class HomePageState extends State<HomePage> {
                 _Row(
                   title: '今日片库精选',
                   subtitle: '片库里还没看过、合你口味的',
+                  onMore: () => _more(HomeShelf.picks),
                   height: 318,
                   children: [for (final it in home.picks) SizedBox(width: 170, child: _poster(it))],
                 ),
@@ -144,6 +151,7 @@ class HomePageState extends State<HomePage> {
                 _Row(
                   title: '每日新片推荐',
                   subtitle: '片库里没有的，点开去搜索下载',
+                  onMore: () => _more(HomeShelf.recs),
                   height: 318,
                   children: [
                     for (final r in home.recs)
@@ -166,6 +174,7 @@ class HomePageState extends State<HomePage> {
               if (_latest.isNotEmpty)
                 _Row(
                   title: '最近入库',
+                  onMore: () => _more(HomeShelf.latest),
                   height: 318,
                   children: [for (final it in _latest) SizedBox(width: 170, child: _poster(it))],
                 ),
@@ -198,14 +207,16 @@ class HomePageState extends State<HomePage> {
   );
 }
 
-/// A titled row that scrolls sideways, with arrow buttons (a mouse wheel scrolls up/down).
+/// A titled row that scrolls sideways, with arrow buttons (a mouse wheel scrolls up/down);
+/// its title and 全部 open it as a page of its own ([onMore]).
 class _Row extends StatefulWidget {
-  const _Row({required this.title, required this.height, required this.children, this.subtitle});
+  const _Row({required this.title, required this.height, required this.children, this.subtitle, this.onMore});
 
   final String title;
   final String? subtitle;
   final double height;
   final List<Widget> children;
+  final VoidCallback? onMore;
 
   @override
   State<_Row> createState() => _RowState();
@@ -257,9 +268,15 @@ class _RowState extends State<_Row> {
             padding: EdgeInsets.fromLTRB(pagePad(context), 0, isCompact(context) ? 4 : 20, 12),
             child: Row(
               children: [
-                Text(
-                  widget.title,
-                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: p.text, letterSpacing: -0.3),
+                MouseRegion(
+                  cursor: widget.onMore == null ? MouseCursor.defer : SystemMouseCursors.click,
+                  child: GestureDetector(
+                    onTap: widget.onMore,
+                    child: Text(
+                      widget.title,
+                      style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: p.text, letterSpacing: -0.3),
+                    ),
+                  ),
                 ),
                 if (widget.subtitle != null && !isCompact(context)) ...[
                   const SizedBox(width: 10),
@@ -284,6 +301,16 @@ class _RowState extends State<_Row> {
                     ),
                   ],
                 ],
+                if (widget.onMore != null) ...[
+                  const SizedBox(width: 6),
+                  TextButton.icon(
+                    onPressed: widget.onMore,
+                    iconAlignment: IconAlignment.end,
+                    icon: const Icon(Icons.chevron_right_rounded, size: 18),
+                    label: const Text('全部'),
+                    style: TextButton.styleFrom(foregroundColor: p.muted, visualDensity: VisualDensity.compact),
+                  ),
+                ],
               ],
             ),
           ),
@@ -306,11 +333,15 @@ class _RowState extends State<_Row> {
 
 /// A 16:9 card: a movie's fanart, title, and how far it was watched.
 class _WideCard extends StatefulWidget {
-  const _WideCard({this.item, this.progress, required this.onTap});
+  const _WideCard({this.item, this.progress, required this.onTap, this.width, this.api});
 
   final LibraryItem? item;
   final double? progress;
   final VoidCallback onTap;
+
+  /// The row's own width by default; a grid's cell.
+  final double? width;
+  final JavHubApi? api;
 
   @override
   State<_WideCard> createState() => _WideCardState();
@@ -323,12 +354,13 @@ class _WideCardState extends State<_WideCard> {
   Widget build(BuildContext context) {
     final p = Palette.of(context);
     final it = widget.item;
+    final api = widget.api ?? App.api;
     final image =
         (it == null
             ? ''
             : it.fanart
-            ? App.api.media(it.id, 'fanart.jpg', width: 480, version: it.posterVersion)
-            : (it.poster ? App.api.media(it.id, 'poster.jpg', width: 360, version: it.posterVersion) : ''));
+            ? api.media(it.id, 'fanart.jpg', width: 480, version: it.posterVersion)
+            : (it.poster ? api.media(it.id, 'poster.jpg', width: 360, version: it.posterVersion) : ''));
     final title = it?.folder ?? '';
     final subtitle = (it == null ? '' : [if (it.watchedAt > 0) '${fmtAgo(it.watchedAt)}看过', it.shortTitle].join(' · '));
     return MouseRegion(
@@ -338,7 +370,7 @@ class _WideCardState extends State<_WideCard> {
       child: GestureDetector(
         onTap: widget.onTap,
         child: SizedBox(
-          width: isCompact(context) ? 232 : 268,
+          width: widget.width ?? (isCompact(context) ? 232 : 268),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -408,6 +440,193 @@ class _WideCardState extends State<_WideCard> {
           ),
         ),
       ),
+    );
+  }
+}
+
+// ---------------- a home row in full: a page of its own ----------------
+
+enum HomeShelf { recent, picks, recs, latest }
+
+const _shelves = {
+  HomeShelf.recent: ('最近观看', '包括网页和 Emby 里看过的'),
+  HomeShelf.picks: ('今日片库精选', '今天的精选在前，后面是片库里还没看过、合你口味的'),
+  HomeShelf.recs: ('每日新片推荐', '今天的推荐在前，后面是其余推荐；点开去搜索下载'),
+  HomeShelf.latest: ('最近入库', '新入库的在前'),
+};
+
+Future<void> openHomeShelf(BuildContext context, HomeShelf shelf) =>
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => HomeShelfPage(shelf: shelf)));
+
+/// One of the home page's rows with all there is of it, in a grid: the whole history, more
+/// picks, every recommendation, the newest movies.
+class HomeShelfPage extends StatefulWidget {
+  const HomeShelfPage({super.key, required this.shelf, this.api});
+
+  final HomeShelf shelf;
+
+  /// JavHub; a test's own.
+  final JavHubApi? api;
+
+  @override
+  State<HomeShelfPage> createState() => _HomeShelfPageState();
+}
+
+class _HomeShelfPageState extends State<HomeShelfPage> {
+  JavHubApi get _api => widget.api ?? App.api;
+  List<LibraryItem>? _items;
+  List<Rec>? _recs;
+  String? _error;
+  bool _loading = false;
+  int _loads = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(HomeShelfPage old) {
+    super.didUpdateWidget(old);
+    // another row in the same place: its own items, not the last one's
+    if (old.shelf != widget.shelf || old.api != widget.api) {
+      _items = null;
+      _recs = null;
+      _error = null;
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    final n = ++_loads, shelf = widget.shelf;
+    bool current() => mounted && n == _loads; // (not overtaken by a newer load)
+    setState(() => _loading = true);
+    try {
+      if (shelf == HomeShelf.recs) {
+        final r = await _api.homeRecs();
+        if (current()) setState(() => _recs = r);
+      } else {
+        final r = await _api.homeShelf(shelf.name);
+        if (current()) setState(() => _items = r);
+      }
+      if (current()) setState(() => _error = null);
+    } catch (e) {
+      if (current()) setState(() => _error = '$e');
+    } finally {
+      if (current()) setState(() => _loading = false);
+    }
+  }
+
+  void _open(LibraryItem it) => openDetail(context, it).then((_) => _load());
+
+  void _search(String code) {
+    Navigator.of(context).popUntil((r) => r.isFirst);
+    Shell.search(context, code);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (title, subtitle) = _shelves[widget.shelf]!;
+    final n = widget.shelf == HomeShelf.recs ? _recs?.length : _items?.length;
+    final pad = pagePad(context);
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(title),
+        actions: [
+          if (_loading)
+            const Padding(padding: EdgeInsets.all(16), child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
+          IconButton(tooltip: '刷新', onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh_rounded)),
+        ],
+      ),
+      body: n == null
+          ? (_error != null ? ErrorBox(_error!, onRetry: _load) : const SkeletonGrid(count: 12))
+          : n == 0
+          ? const EmptyHint('还没有内容', icon: Icons.inbox_outlined)
+          : CustomScrollView(slivers: [
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(pad, 4, pad, 14),
+                sliver: SliverToBoxAdapter(
+                  child: Text('$subtitle · $n 部', style: TextStyle(color: Palette.of(context).muted, fontSize: 12.5)),
+                ),
+              ),
+              SliverPadding(padding: EdgeInsets.symmetric(horizontal: pad), sliver: _grid(n)),
+              SliverToBoxAdapter(child: SizedBox(height: bottomGap(context))),
+            ]),
+    );
+  }
+
+  Widget _grid(int n) {
+    final compact = isCompact(context);
+    if (widget.shelf == HomeShelf.recent) {
+      // 16:9 cards with how far each was watched, as on the home page
+      return SliverLayoutBuilder(builder: (context, c) {
+        final gap = compact ? 10.0 : 16.0;
+        final cols = math.max(1, ((c.crossAxisExtent + gap) / ((compact ? 200 : 268) + gap)).floor());
+        final cell = (c.crossAxisExtent - gap * (cols - 1)) / cols;
+        return SliverGrid(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: cols,
+            crossAxisSpacing: gap,
+            mainAxisSpacing: compact ? 14 : 22,
+            mainAxisExtent: cell * 9 / 16 + 56,
+          ),
+          delegate: SliverChildBuilderDelegate((context, i) {
+            final it = _items![i];
+            final prog = it.progress;
+            return _WideCard(
+              item: it,
+              api: _api,
+              width: double.infinity,
+              progress: prog != null && prog.dur > 0 ? prog.fraction : null,
+              onTap: () => _open(it),
+            );
+          }, childCount: n),
+        );
+      });
+    }
+    final grid = SliverGridDelegateWithMaxCrossAxisExtent(
+      maxCrossAxisExtent: compact ? 140 : 186,
+      mainAxisSpacing: compact ? 14 : 22,
+      crossAxisSpacing: compact ? 10 : 18,
+      childAspectRatio: 0.565,
+    );
+    if (widget.shelf == HomeShelf.recs) {
+      return SliverGrid(
+        gridDelegate: grid,
+        delegate: SliverChildBuilderDelegate((context, i) {
+          final r = _recs![i];
+          return PosterTile(
+            image: r.cover.isEmpty ? '' : _api.image(r.cover),
+            cover: true,
+            code: r.code,
+            subtitle: r.reasons.isEmpty ? r.title : r.reasons.first,
+            badges: [
+              if (r.subMagnet) const Badge2('中字磁链'),
+              if (r.upcoming) const Badge2('未发售', color: badgeDark) else if (r.wished) const Badge2('想看', color: badgeBlue),
+              if (r.rating > 0) Badge2('★ ${r.rating.toStringAsFixed(1)}', color: badgeDark),
+            ],
+            onTap: () => _search(r.code),
+          );
+        }, childCount: n),
+      );
+    }
+    return SliverGrid(
+      gridDelegate: grid,
+      delegate: SliverChildBuilderDelegate((context, i) {
+        final it = _items![i];
+        return PosterTile(
+          image: it.poster ? _api.media(it.id, 'poster.jpg', width: 360, version: it.posterVersion) : '',
+          code: it.folder,
+          subtitle: it.shortTitle,
+          badges: [
+            if (it.chineseSub) const Badge2('中字'),
+            if (it.cloud) const Badge2('115', color: badgeBlue),
+          ],
+          corner: markBadges(it),
+          onTap: () => _open(it),
+        );
+      }, childCount: n),
     );
   }
 }

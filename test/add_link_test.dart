@@ -12,9 +12,24 @@ import 'package:javhub_desktop/screens/jobs.dart';
 const _ed2k = 'ed2k://|file|%5BHD%5DSSIS-001-C.mp4|5368709120|0123456789ABCDEF0123456789ABCDEF|/';
 
 /// JavHub with two places to download to (115 by default, with two library folders)
-/// that records the jobs asked for.
-JavHubApi _api(List<Map<String, dynamic>> posted) => JavHubApi(
+/// that records the jobs asked for; with [lookups], it has SSIS-001 in its library (and
+/// records what it was asked about it).
+JavHubApi _api(List<Map<String, dynamic>> posted, {List<Uri>? lookups}) => JavHubApi(
   client: MockClient((r) async {
+    if (r.url.path == '/api/library/lookup' && lookups != null) {
+      lookups.add(r.url);
+      final typed = (r.url.queryParameters['code'] ?? '').toUpperCase().replaceAll('-', '');
+      final code = typed.isNotEmpty ? typed.replaceFirstMapped(RegExp(r'^([A-Z]+)(\d+)$'), (m) => '${m[1]}-${m[2]}') : 'SSIS-001';
+      final have = code == 'SSIS-001';
+      return http.Response(
+        jsonEncode({
+          'code': code,
+          'in_library': [if (have) {'id': 'm1', 'code': 'SSIS-001', 'folder': 'SSIS-001', 'chinese_sub': true}],
+        }),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    }
     if (r.url.path == '/api/backends') {
       return http.Response(
         jsonEncode({
@@ -68,6 +83,14 @@ Future<Job?> _open(WidgetTester tester, JavHubApi api, Size size, {String clipbo
 ChoiceChip _chip(WidgetTester tester, String title) =>
     tester.widget<ChoiceChip>(find.ancestor(of: find.text(title), matching: find.byType(ChoiceChip)));
 
+bool _replaceTicked(WidgetTester tester) => tester.widget<FilterChip>(find.widgetWithText(FilterChip, '替换片库已有')).selected;
+
+/// What is typed is looked up a moment later.
+Future<void> _settle(WidgetTester tester) async {
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.pumpAndSettle();
+}
+
 void main() {
   for (final (name, size) in [('desktop', const Size(1280, 800)), ('phone', const Size(360, 740))]) {
     testWidgets('an ed2k link copied before opening is filled in and goes to 115 ($name)', (tester) async {
@@ -87,6 +110,37 @@ void main() {
       expect(find.byType(AddLinkDialog), findsNothing); // closed with the job
     });
   }
+
+  testWidgets('a movie already in the library ticks 替换片库已有 by itself; set by hand, it stays as set', (tester) async {
+    final posted = <Map<String, dynamic>>[];
+    final lookups = <Uri>[];
+    await _open(tester, _api(posted, lookups: lookups), const Size(1280, 800), clipboard: _ed2k);
+    await _settle(tester);
+    // the 番号 in the copied link's file name is in the library
+    expect(lookups.last.queryParameters['link'], _ed2k);
+    expect(find.textContaining('片库已有 SSIS-001：SSIS-001 (中字)'), findsOneWidget);
+    expect(_replaceTicked(tester), isTrue);
+    final code = find.byType(TextField).at(1);
+    // another 番号 typed, not in the library: unticked again
+    await tester.enterText(code, 'abp-123');
+    await _settle(tester);
+    expect(find.textContaining('📁 片库已有'), findsNothing); // (the chip's own label has those words too)
+    expect(_replaceTicked(tester), isFalse);
+    await tester.enterText(code, 'ssis-001');
+    await _settle(tester);
+    expect(_replaceTicked(tester), isTrue);
+    // unticked by hand: it stays so
+    await tester.tap(find.text('替换片库已有'));
+    await tester.pump();
+    await tester.enterText(code, 'SSIS-001');
+    await _settle(tester);
+    expect(find.textContaining('片库已有 SSIS-001'), findsOneWidget);
+    expect(_replaceTicked(tester), isFalse);
+    await tester.tap(find.text('开始下载'));
+    await tester.pumpAndSettle();
+    expect(posted.single['replace'], false);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('a magnet with a typed code may go to qBittorrent; anything else is not sent', (tester) async {
     final posted = <Map<String, dynamic>>[];
