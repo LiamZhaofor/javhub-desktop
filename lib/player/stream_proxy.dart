@@ -28,8 +28,8 @@ const javFreshHeader = 'X-Jav-Fresh';
 /// seconds to open.
 ///
 /// So mpv's reads end here, on 127.0.0.1, and upstream at most [maxUpstream]
-/// requests per file fetch stretches of ~0.35 s each on the connection they
-/// get (up to [runChunks] chunks), each request going on the fastest idle
+/// requests per file fetch stretches of ~0.35 s each (~2.5 s while mpv reads on)
+/// on the connection they get (up to [runChunks] chunks), each request going on the fastest idle
 /// connection. Connections are kept: a seek lets the requests about to end
 /// finish - what mpv now waits for goes on whichever brings it soonest - so the
 /// fast ones, done first and taken up most, stay; only one that would still
@@ -450,7 +450,7 @@ class JavStreamProxy {
         // long: the long one keeps the bytes coming with few waits for a first
         // byte (~100-250 ms each), and the quick one's connection is almost always
         // about to be free and warm for a seek.
-        final quick = !s.transfers.any((t) => t.quick);
+        final quick = !_steady(s) && !s.transfers.any((t) => t.quick);
         // The other one is as long as ~0.35 s (cut to fit the connection it gets,
         // see [_fit]) - the wait for its first byte is then a small part of it, and
         // at a seek it is about to end, so its connection is kept - except for the
@@ -460,7 +460,7 @@ class JavStreamProxy {
         var run = 1;
         if (!quick && !(reader != null && w[0] == reader.chunk && i <= reader.first + _seekChunks)) {
           final rate = s.rate;
-          run = rate == null ? runChunks : math.max(1, math.min(runChunks, (rate * 350 / chunkSize).round()));
+          run = rate == null ? runChunks : math.max(1, math.min(runChunks, (rate * _runMs(s) / chunkSize).round()));
         }
         var j = i;
         // (it stops before a chunk an earlier request left part done: the answer
@@ -624,11 +624,24 @@ class JavStreamProxy {
     return null;
   }
 
-  /// [t] ends where ~0.35 s at [rate] (bytes per ms) takes it; the chunks after
+  /// mpv reads on, past the first chunks of where it began (a seek, the start):
+  /// the cache filling, nobody waiting.
+  bool _steady(_Session s) {
+    final r = _readerOf(s);
+    return r != null && r.chunk > r.first + _seekChunks;
+  }
+
+  /// How long (ms on its connection) a long request runs. Each one waits ~0.1-0.3 s
+  /// for its first byte: with ~0.35 s requests a connection was idle about half the
+  /// time (a cache filling at ~6 of 11 MB/s). Reading on, both connections run ~2.5 s
+  /// requests (~80%); around a seek they stay short, about to end when mpv jumps.
+  double _runMs(_Session s) => _steady(s) ? 2500 : 350;
+
+  /// [t] ends where [_runMs] at [rate] (bytes per ms) takes it; the chunks after
   /// are free for others.
   void _fit(_Transfer t, double rate) {
     final s = t.s;
-    final n = (rate * 350 / chunkSize).round();
+    final n = (rate * _runMs(s) / chunkSize).round();
     final last = t.at + (n < 1 ? 1 : n) - 1;
     if (last >= t.last) return;
     for (var i = last + 1; i <= t.last; i++) {

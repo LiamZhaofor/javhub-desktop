@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../app.dart';
 import 'jav_player.dart';
 import 'settings.dart';
 import 'stream_proxy.dart' show trace;
@@ -32,11 +33,41 @@ String bufferLine({required String seconds, required String cacheState, required
   return '缓冲    $secs 秒   下载 $mbs MB/s';
 }
 
-/// One hit of the Xunlei (迅雷) subtitle search.
+/// One hit of the online subtitle search: JavHub's (迅雷 and SubtitleCat), or
+/// Xunlei's own when JavHub can't be asked.
 class OnlineSubtitle {
-  const OnlineSubtitle({required this.name, required this.url, required this.ext, this.extra = '', this.duration});
+  const OnlineSubtitle({
+    required this.name,
+    required this.url,
+    required this.ext,
+    this.extra = '',
+    this.duration,
+    this.source = '迅雷',
+    this.viaServer = false,
+  });
+
+  /// A hit in JavHub's `/api/subs/search` answer (its duration in seconds).
+  factory OnlineSubtitle.fromServer(Map<String, dynamic> j) {
+    final secs = (j['duration'] as num?)?.toInt() ?? 0;
+    return OnlineSubtitle(
+      name: '${j['name'] ?? ''}',
+      url: '${j['url'] ?? ''}',
+      ext: '${j['ext'] ?? 'srt'}',
+      extra: '${j['extra'] ?? ''}',
+      duration: secs > 0 ? Duration(seconds: secs) : null,
+      source: '${j['source'] ?? ''}',
+      viaServer: true,
+    );
+  }
 
   final String name;
+
+  /// Where it was found: 迅雷 or SubtitleCat.
+  final String source;
+
+  /// Fetched through JavHub (which only hands out what its search found; SubtitleCat
+  /// may need its proxy).
+  final bool viaServer;
 
   /// Xunlei's links carry no extension; the format is in [ext].
   final String url;
@@ -362,8 +393,22 @@ class JavPlayerTools extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Searches through JavHub (迅雷 and SubtitleCat at once); JavHub not answering:
+  /// Xunlei itself.
   Future<List<OnlineSubtitle>> searchOnline() async {
     if (code.isEmpty) throw Exception('无法从片名识别番号');
+    try {
+      final d = await App.api.get('/api/subs/search', {'q': code}).timeout(const Duration(seconds: 40));
+      return [
+        for (final j in (d['items'] as List? ?? const []))
+          if (j is Map && '${j['url'] ?? ''}'.isNotEmpty) OnlineSubtitle.fromServer(j.cast<String, dynamic>()),
+      ];
+    } catch (_) {
+      return _searchXunlei();
+    }
+  }
+
+  Future<List<OnlineSubtitle>> _searchXunlei() async {
     final uri = Uri.https('api-shoulei-ssl.xunlei.com', '/oracle/subtitle', {'name': code});
     final r = await _client
         .get(uri, headers: {'Accept': 'application/json, text/plain, */*', 'Cache-Control': 'no-cache'})
@@ -374,7 +419,11 @@ class JavPlayerTools extends ChangeNotifier {
 
   Future<bool> loadOnlineSubtitle(OnlineSubtitle sub) async {
     try {
-      final r = await _client.get(Uri.parse(sub.url)).timeout(const Duration(seconds: 20));
+      final r = sub.viaServer
+          ? await _client
+                .get(Uri.parse(App.api.url('/api/subs/fetch', {'u': sub.url, 'raw': '1'})), headers: App.api.authHeaders)
+                .timeout(const Duration(seconds: 40))
+          : await _client.get(Uri.parse(sub.url)).timeout(const Duration(seconds: 20));
       if (r.statusCode < 200 || r.statusCode >= 300 || r.bodyBytes.isEmpty) {
         toast('字幕下载失败 (HTTP ${r.statusCode})');
         return false;

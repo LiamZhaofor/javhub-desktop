@@ -977,7 +977,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
                                 _MenuRow(
                                   selected: _tools.loadedOnline.contains(s.url) && _tools.subtitlesOn,
                                   title: s.name,
-                                  subtitle: [s.ext.toUpperCase(), if (s.duration != null) fmtClock(s.duration!), if (s.extra.isNotEmpty) s.extra].join(' · '),
+                                  subtitle: [if (s.source.isNotEmpty) s.source, s.ext.toUpperCase(), if (s.duration != null) fmtClock(s.duration!), if (s.extra.isNotEmpty) s.extra].join(' · '),
                                   tag: s.fits(video) ? '推荐' : null,
                                   // loaded already: tapping it turns subtitles off (and on again)
                                   onTap: () => (_tools.loadedOnline.contains(s.url)

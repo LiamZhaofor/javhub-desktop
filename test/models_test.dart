@@ -91,6 +91,18 @@ void main() {
     expect(subs.single.fits(Duration.zero), isFalse);
   });
 
+  test("JavHub's subtitle search: 迅雷 and SubtitleCat hits, fetched through JavHub", () {
+    final x = OnlineSubtitle.fromServer({'name': 'SSIS-469.srt', 'url': 'https://s/a', 'ext': 'srt', 'extra': '（网友上传）', 'duration': 8988, 'source': '迅雷'});
+    expect(x.duration, const Duration(seconds: 8988));
+    expect(x.viaServer, isTrue);
+    final c = OnlineSubtitle.fromServer({'name': 'LULU-204.zh-CN.srt', 'url': 'https://www.subtitlecat.com/subs/1/x.srt', 'ext': 'srt', 'extra': '简体中文（机器翻译）', 'duration': 0, 'source': 'SubtitleCat'});
+    expect(c.duration, isNull);
+    expect(c.source, 'SubtitleCat');
+    expect(c.fits(const Duration(hours: 2)), isFalse);
+    // Xunlei asked directly (JavHub not answering): fetched from where it is
+    expect(parseXunleiSubtitles({'code': 0, 'data': [{'url': 'https://s/b', 'ext': 'srt', 'name': 'n'}]}).single.viaServer, isFalse);
+  });
+
   test('shared progress: parts, resumable, finished', () {
     final parts = parseProgress({
       'parts': {
