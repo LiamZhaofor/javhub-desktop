@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app.dart';
 import 'models.dart';
+import 'player/stream_proxy.dart' show CdnClient, CdnResponse;
 
 /// Local downloads (下载到本地): a library movie's videos, and its subtitles and
 /// poster, to this device - to watch without JavHub, or without a connection.
@@ -47,7 +48,6 @@ class DownloadManager extends ChangeNotifier {
     this.flushBytes = 1 << 20,
     this.minSteal = 4 << 20,
     this.tick = const Duration(seconds: 1),
-    this.readTimeout = const Duration(seconds: 30),
     this.retryBase = const Duration(seconds: 1),
   }) {
     client
@@ -96,10 +96,14 @@ class DownloadManager extends ChangeNotifier {
   final int flushBytes;
   final int minSteal;
   final Duration tick;
-  final Duration readTimeout;
   final Duration retryBase;
 
+  /// JavHub's answers (the 115 link, a NAS file's size, subtitles).
   final HttpClient client = HttpClient();
+
+  /// The video's bytes: connections that close when a request is dropped (115
+  /// keeps counting one dart:io's client would read to its end).
+  final CdnClient cdn = CdnClient();
 
   // ---------------- settings ----------------
 
@@ -438,6 +442,7 @@ class DownloadManager extends ChangeNotifier {
     _saveTimer = null;
     await save();
     client.close(force: true);
+    cdn.close();
   }
 
   // ---------------- Android: mobile data ----------------
@@ -644,8 +649,11 @@ class LocalDownload {
 /// A stretch of the file one connection fetches: [pos, end), [end] lowered when
 /// another connection takes its last part.
 class _Piece {
-  _Piece(this.pos, this.end);
+  _Piece(this.pos, this.end) : from = pos;
 
+  /// Where it began: all of [from, end) is its own while it runs (bytes arrived may
+  /// not be written yet).
+  final int from;
   int pos;
   int end;
 }
@@ -655,7 +663,10 @@ class _Worker {
 
   final int n;
   _Piece? piece;
-  HttpClientRequest? req;
+
+  /// Drops the request on its way, or the answer coming (closing its connection).
+  void Function()? cancel;
+  CdnResponse? resp;
 
   /// Bytes in a second, over the last few seconds of this connection.
   double rate = 0;
@@ -664,6 +675,11 @@ class _Worker {
   int connAt = 0;
   int lastRestart = 0;
   bool restart = false;
+
+  void drop() {
+    resp?.abort();
+    cancel?.call();
+  }
 }
 
 class _Refused implements Exception {
@@ -717,9 +733,7 @@ class _Job {
     stopped = true;
     stopAs = as;
     for (final w in workers) {
-      try {
-        w.req?.abort();
-      } catch (_) {}
+      w.drop();
     }
     poke();
   }
@@ -743,9 +757,7 @@ class _Job {
       if (fatal != null || stopped) {
         stopped = true;
         for (final w in workers) {
-          try {
-            w.req?.abort();
-          } catch (_) {}
+          w.drop();
         }
       }
       while (_live > 0) {
@@ -945,7 +957,7 @@ class _Job {
   List<int>? _freeGap() {
     final taken = RangeSet(d.done.ranges.map((r) => [r[0], r[1]]).toList());
     for (final p in pieces) {
-      taken.add(p.pos, p.end);
+      taken.add(p.from, p.end);
     }
     final gaps = taken.missing(d.size!);
     return gaps.isEmpty ? null : gaps.first;
@@ -1013,27 +1025,28 @@ class _Job {
       if (_live > target) return;
       final link = await _getLink();
       final gen = _linkGen;
-      final HttpClientResponse resp;
+      final CdnResponse resp;
+      final asked = p.end;
       try {
-        final req = await m.client.getUrl(link);
-        w.req = req;
-        req.followRedirects = false; // (followed here, the range kept)
-        _headersFor().forEach(req.headers.set);
-        req.headers
-          ..set(HttpHeaders.userAgentHeader, DownloadManager.userAgent)
-          ..set(HttpHeaders.rangeHeader, 'bytes=${p.pos}-${p.end - 1}');
-        resp = await req.close().timeout(const Duration(seconds: 30));
+        resp = await m.cdn.get(link, p.pos, asked - 1, DownloadManager.userAgent, headers: _headersFor(),
+            onConn: (cancel, warm, rate) {
+          w.cancel = cancel;
+          if (stopped) cancel();
+          return asked - 1;
+        });
+        w.resp = resp;
       } catch (e) {
+        w.cancel = null;
         if (stopped) return;
         await _backoff(++failures, e);
         continue;
       }
-      final st = resp.statusCode;
+      final st = resp.status;
       if (st == HttpStatus.partialContent || (st == HttpStatus.ok && p.pos == 0)) {
         if (st == HttpStatus.partialContent) {
-          final at = RegExp(r'bytes (\d+)-').firstMatch(resp.headers.value('content-range') ?? '');
+          final at = RegExp(r'bytes (\d+)-').firstMatch(resp.header('content-range') ?? '');
           if (at == null || int.parse(at[1]!) != p.pos) {
-            await resp.drain<void>().catchError((_) {});
+            resp.abort();
             throw _Refused('服务器返回的数据位置不对');
           }
         }
@@ -1044,30 +1057,40 @@ class _Job {
           ..rate = 0;
         refusals = 0;
         try {
-          await _read(w, p, resp);
+          await _read(w, p, resp, asked);
           failures = 0;
         } on FileSystemException {
           rethrow;
         } catch (e) {
           if (stopped) return;
           await _backoff(++failures, e);
+        } finally {
+          w
+            ..resp = null
+            ..cancel = null;
         }
         continue;
       }
+      w
+        ..resp = null
+        ..cancel = null;
       if (st == HttpStatus.ok) {
-        await resp.drain<void>().catchError((_) {});
+        resp.abort();
         throw _Refused('服务器不支持分段下载');
       }
-      final location = resp.headers.value(HttpHeaders.locationHeader);
-      if (resp.isRedirect && location != null && ++redirects <= 5) {
-        await resp.drain<void>().catchError((_) {});
+      final location = resp.header('location');
+      if (st >= 300 && st < 400 && location != null && ++redirects <= 5) {
+        resp.abort();
         if (gen == _linkGen) {
           _link = link.resolve(location);
           _linkGen++;
         }
         continue;
       }
-      final body = await _text(resp);
+      final body = await resp.text().timeout(const Duration(seconds: 10), onTimeout: () {
+        resp.abort();
+        return '';
+      }).catchError((_) => '');
       if (st == HttpStatus.forbidden && body.contains('pmt')) {
         // 115 counts more requests on this file than it allows (a player at this
         // address, or a request it has not let go of yet): one connection fewer for a
@@ -1094,19 +1117,6 @@ class _Job {
     }
   }
 
-  Future<String> _text(HttpClientResponse resp) async {
-    try {
-      final b = BytesBuilder(copy: false);
-      await for (final c in resp.timeout(const Duration(seconds: 10))) {
-        b.add(c);
-        if (b.length > 4096) break;
-      }
-      return utf8.decode(b.takeBytes(), allowMalformed: true);
-    } catch (_) {
-      return '';
-    }
-  }
-
   Future<void> _backoff(int failures, Object e) async {
     if (e is FileSystemException) throw e;
     if (failures > 8) throw e;
@@ -1120,35 +1130,50 @@ class _Job {
     }
   }
 
+  /// Bytes on their way to the file (not written yet), all connections.
+  int _unwritten = 0;
+
   /// The answer's bytes into the file, in [DownloadManager.flushBytes] writes,
-  /// each noted when written. Ends at the piece's end (which may have come nearer),
-  /// on a stop, or when the connection is to be replaced.
-  Future<void> _read(_Worker w, _Piece p, HttpClientResponse resp) async {
+  /// each noted when written ([_Piece.pos] is where the bytes arrived to; when this
+  /// ends, all of them are written). Ends at the piece's end (which may have come
+  /// nearer: the rest of the answer is dropped with its connection), on a stop, or
+  /// when the connection is to be replaced.
+  Future<void> _read(_Worker w, _Piece p, CdnResponse resp, int asked) async {
     final buf = BytesBuilder(copy: false);
     var at = p.pos;
-    Future<void> flush() async {
+    var bufAt = at;
+    Object? writeError;
+    void flush() {
       if (buf.isEmpty) return;
-      final n = buf.length;
-      await _write(at, buf.takeBytes());
-      d.done.add(at, at + n);
-      at += n;
-      p.pos = at;
+      final n = buf.length, from = bufAt;
+      final bytes = buf.takeBytes();
+      bufAt += n;
+      _unwritten += n;
+      unawaited(_write(from, bytes).then((_) => d.done.add(from, from + n), onError: (Object e) => writeError ??= e).whenComplete(() => _unwritten -= n));
     }
 
     try {
-      await for (final chunk in resp.timeout(m.readTimeout)) {
-        final room = p.end - at - buf.length;
-        if (room <= 0) break;
-        final data = chunk.length > room ? chunk.sublist(0, room) : chunk;
+      await resp.body((chunk) {
+        if (stopped || w.restart || _live > target || writeError != null) return false;
+        final room = p.end - at;
+        if (room <= 0) return false;
+        final data = chunk.length > room ? Uint8List.sublistView(chunk, 0, room) : chunk;
         buf.add(data);
+        at += data.length;
+        p.pos = at;
         _bytes += data.length;
         w.bytes += data.length;
-        if (buf.length >= m.flushBytes) await flush();
-        if (at + buf.length >= p.end || stopped || w.restart || _live > target) break;
-      }
+        if (buf.length >= m.flushBytes) flush();
+        // the piece's end: the answer ends here too, unless its last part went to another
+        // connection (then the rest is dropped); a disk behind the network: a breath
+        if (at >= p.end) return p.end == asked;
+        return _unwritten < 64 << 20;
+      });
     } finally {
-      await flush();
+      flush();
+      await _io;
     }
+    if (writeError != null) throw writeError!;
     if (at < p.end && !stopped && !w.restart && _live <= target) throw const SocketException('连接中断');
   }
 
@@ -1177,7 +1202,7 @@ class _Job {
     if (workers.length >= 2) {
       for (final w in workers) {
         final p = w.piece;
-        if (p == null || w.restart || w.req == null) continue;
+        if (p == null || w.restart || w.resp == null) continue;
         if (now - w.connAt < 10000 || now - w.lastRestart < 30000) continue;
         if (p.end - p.pos < 16 << 20) continue;
         if (w.rate < best * 0.4) {

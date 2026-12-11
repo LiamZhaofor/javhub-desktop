@@ -94,7 +94,7 @@ class JavStreamProxy {
   final HttpClient _client = HttpClient()
     ..idleTimeout = const Duration(seconds: 120)
     ..autoUncompress = false;
-  final _cdn = _CdnClient();
+  final _cdn = CdnClient();
   final _sessions = LinkedHashMap<String, _Session>();
   int _nextId = 0;
 
@@ -1239,7 +1239,7 @@ class _Transfer {
   /// For the watchdog: [got] at its last look, and the speed since (bytes/ms).
   int lastGot = 0;
   double recent = -1;
-  _CdnResponse? response;
+  CdnResponse? response;
 
   /// Closes the connection of the request on its way (before its answer came).
   void Function()? cancel;
@@ -1332,7 +1332,10 @@ class _Session {
 /// HttpClient cannot drop a response half way (cancelling one keeps the
 /// connection reading in the background), and 115 counts a request for as long
 /// as its connection carries it.
-class _CdnClient {
+/// HTTP/1.1 range requests on connections of its own: one dropped is closed at
+/// once (which frees 115's slot - dart:io's client would read the rest of the
+/// answer first), idle ones kept, the fastest taken first.
+class CdnClient {
   final _idle = <String, List<_CdnConn>>{};
   bool _closed = false;
 
@@ -1340,8 +1343,8 @@ class _CdnClient {
   /// before its answer comes, whether the connection is up to speed (it carried
   /// an answer just before) and what it last got (bytes per ms), and says where
   /// the range ends.
-  Future<_CdnResponse> get(Uri url, int from, int to, String userAgent,
-      {int Function(void Function() cancel, bool warm, double? rate)? onConn}) async {
+  Future<CdnResponse> get(Uri url, int from, int to, String userAgent,
+      {int Function(void Function() cancel, bool warm, double? rate)? onConn, Map<String, String> headers = const {}}) async {
     final key = '${url.scheme}://${url.host}:${url.port}';
     for (var attempt = 0;; attempt++) {
       final pool = _idle[key];
@@ -1371,7 +1374,7 @@ class _CdnClient {
         // the CDN answers in ~0.1-0.4 s: a reused connection silent for longer is
         // taken for dead, and the request goes again on a new one
         final res = await conn
-            .send(url, from, end, userAgent, onIdle: () => _park(key, conn))
+            .send(url, from, end, userAgent, headers: headers, onIdle: () => _park(key, conn))
             .timeout(Duration(seconds: reused != null ? 3 : 8));
         res.reused = reused != null;
         return res;
@@ -1499,23 +1502,25 @@ class _CdnConn {
   Timer? _idleTimer;
   void Function()? _unpark;
   void Function()? _onIdle;
-  Completer<_CdnResponse>? _head;
+  Completer<CdnResponse>? _head;
   final _headBytes = <int>[];
-  _CdnResponse? _res;
+  CdnResponse? _res;
 
-  Future<_CdnResponse> send(Uri url, int from, int to, String userAgent, {required void Function() onIdle}) {
+  Future<CdnResponse> send(Uri url, int from, int to, String userAgent,
+      {required void Function() onIdle, Map<String, String> headers = const {}}) {
     if (_dead) return Future.error(const SocketException('connection closed'));
     _idleTimer?.cancel();
     _unpark = null;
     _onIdle = onIdle;
     final path = '${url.path.isEmpty ? '/' : url.path}${url.hasQuery ? '?${url.query}' : ''}';
     final host = url.hasPort ? '${url.host}:${url.port}' : url.host;
-    _head = Completer<_CdnResponse>();
+    _head = Completer<CdnResponse>();
     _headBytes.clear();
     _socket.add(utf8.encode('GET $path HTTP/1.1\r\n'
         'Host: $host\r\n'
         'User-Agent: $userAgent\r\n'
         'Range: bytes=$from-$to\r\n'
+        '${headers.entries.map((e) => '${e.key}: ${e.value}\r\n').join()}'
         'Accept: */*\r\n'
         'Accept-Encoding: identity\r\n'
         'Connection: keep-alive\r\n\r\n'));
@@ -1563,7 +1568,7 @@ class _CdnConn {
         final k = l.indexOf(':');
         if (k > 0) headers[l.substring(0, k).trim().toLowerCase()] = l.substring(k + 1).trim();
       }
-      final res = _res = _CdnResponse(this, parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0, headers);
+      final res = _res = CdnResponse(this, parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0, headers);
       head.complete(res);
       if (!res.chunked && res._left == 0) {
         res._end(); // no body
@@ -1589,7 +1594,7 @@ class _CdnConn {
   }
 
   /// The response [r] ended: the connection is free for the next request.
-  void _ended(_CdnResponse r, bool reusable) {
+  void _ended(CdnResponse r, bool reusable) {
     if (_res != r) return;
     _res = null;
     if (reusable && !_dead) {
@@ -1617,8 +1622,8 @@ class _CdnConn {
 }
 
 /// A CDN response; its body is read once, with [body] or [text].
-class _CdnResponse {
-  _CdnResponse(this._conn, this.status, this._headers) {
+class CdnResponse {
+  CdnResponse(this._conn, this.status, this._headers) {
     chunked = (_headers['transfer-encoding'] ?? '').toLowerCase().contains('chunked');
     contentLength = int.tryParse(_headers['content-length'] ?? '');
     keepAlive = (_headers['connection'] ?? '').toLowerCase() != 'close';
