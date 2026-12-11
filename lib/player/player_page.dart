@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../app.dart';
+import '../downloads.dart';
 import '../models.dart';
 import '../platform.dart';
 import '../theme.dart';
@@ -190,6 +191,8 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     }
     unawaited(_start());
     if (widget.itemId.isNotEmpty) unawaited(_loadPreviews());
+    // the phone: local downloads make room while it plays (a window's player: its main window says so)
+    if (!isDesktop) DownloadManager.instance.playing(widget.itemId, true);
     if (!isDesktop) {
       // a phone plays fullscreen, sideways
       unawaited(SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]));
@@ -524,6 +527,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   @override
   void dispose() {
+    if (!isDesktop) DownloadManager.instance.playing(widget.itemId, false);
     unawaited(_leave());
     if (widget.windowed) windowManager.removeListener(this);
     _rightHold?.cancel();

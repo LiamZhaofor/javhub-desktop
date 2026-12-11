@@ -101,6 +101,19 @@ class MainActivity : FlutterActivity() {
                 result.error("install", e.message, null)
             }
         }
+        // Local downloads: whether the network now is a metered one (mobile data, a phone's hotspot).
+        MethodChannel(messenger, "javhub/net").setMethodCallHandler { call, result ->
+            if (call.method != "metered") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+                result.success(cm.isActiveNetworkMetered)
+            } catch (e: Exception) {
+                result.success(true) // (unknown: taken as mobile data)
+            }
+        }
         // The player's swipes: this window's brightness (-1 = the system's again) and the media volume.
         MethodChannel(messenger, "javhub/screen").setMethodCallHandler { call, result ->
             val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager

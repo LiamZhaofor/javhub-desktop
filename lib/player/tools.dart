@@ -350,6 +350,12 @@ class JavPlayerTools extends ChangeNotifier {
   /// A subtitle file of the library item (served by JavHub, behind the login).
   Future<void> loadRemoteFile(String name, String url, Map<String, String> headers) async {
     try {
+      if (!url.startsWith('http')) {
+        // a downloaded movie's subtitles: a file next to it
+        final bytes = await File(url).readAsBytes();
+        if (bytes.isNotEmpty) await addSubtitleFile(await _tempFile(name, bytes), name);
+        return;
+      }
       final r = await _client.get(Uri.parse(url), headers: headers).timeout(const Duration(seconds: 30));
       if (r.statusCode != 200 || r.bodyBytes.isEmpty) return;
       await addSubtitleFile(await _tempFile(name, r.bodyBytes), name);

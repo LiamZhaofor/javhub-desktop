@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'api.dart';
+import 'downloads.dart';
 import 'motion.dart';
 import 'platform.dart';
 import 'screens/home.dart';
@@ -315,6 +316,8 @@ class _ShellState extends State<Shell> {
   void initState() {
     super.initState();
     _current = this;
+    // 下载到本地: what was downloading goes on
+    unawaited(DownloadManager.instance.start());
     unawaited(_pollJobs());
     unawaited(_pollReleases());
     _releasesTimer = Timer.periodic(const Duration(minutes: 30), (_) => unawaited(_pollReleases()));

@@ -5,10 +5,12 @@ import 'package:flutter/services.dart';
 
 import '../api.dart';
 import '../app.dart';
+import '../downloads.dart';
 import '../models.dart';
 import '../platform.dart';
 import '../widgets.dart';
 import 'dest_picker.dart';
+import 'local_downloads.dart';
 
 class JobsPage extends StatefulWidget {
   const JobsPage({super.key});
@@ -22,6 +24,9 @@ class _JobsPageState extends State<JobsPage> {
   String? _error;
   Timer? _timer;
   final _openLogs = <String>{};
+
+  /// 本地下载 (this device) instead of JavHub's jobs.
+  bool _local = false;
 
   @override
   void initState() {
@@ -72,13 +77,49 @@ class _JobsPageState extends State<JobsPage> {
   Widget build(BuildContext context) {
     final jobs = _jobs;
     final hint = Theme.of(context).hintColor;
+    // (a phone: next to the title, without icons - the row below has the buttons)
+    final compact = isCompact(context);
+    final switcher = SegmentedButton<bool>(
+      showSelectedIcon: false,
+      style: compact ? const ButtonStyle(visualDensity: VisualDensity.compact) : null,
+      segments: [
+        ButtonSegment(value: false, label: const Text('网盘任务'), icon: compact ? null : const Icon(Icons.cloud_download_outlined, size: 18)),
+        ButtonSegment(value: true, label: const Text('本地下载'), icon: compact ? null : const Icon(Icons.download_for_offline_outlined, size: 18)),
+      ],
+      selected: {_local},
+      onSelectionChanged: (v) => setState(() => _local = v.first),
+    );
+    final trailing = compact ? Padding(padding: const EdgeInsets.only(left: 12), child: switcher) : null;
+    if (_local) {
+      final m = DownloadManager.instance;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ListenableBuilder(
+            listenable: m,
+            builder: (context, _) => PageHeader(
+              title: '下载任务',
+              subtitle: '本地下载：${m.items.where((d) => d.active).length} 个进行中 · 已下载 ${m.items.where((d) => d.isDone).length} 个',
+              trailing: trailing,
+              actions: [
+                if (!compact) switcher,
+                IconButton.outlined(tooltip: '本地下载设置', onPressed: () => showLocalDownloadSettings(context), icon: const Icon(Icons.settings_outlined, size: 20)),
+              ],
+            ),
+          ),
+          const Expanded(child: LocalDownloadsView()),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         PageHeader(
           title: '下载任务',
           subtitle: jobs == null ? null : '${jobs.where((j) => j.active).length} 个进行中 · 共 ${jobs.length} 个',
+          trailing: trailing,
           actions: [
+            if (!compact) switcher,
             FilledButton.tonalIcon(onPressed: _addLink, icon: const Icon(Icons.add_link_rounded, size: 20), label: const Text('添加链接')),
             IconButton.outlined(tooltip: '刷新', onPressed: _poll, icon: const Icon(Icons.refresh_rounded, size: 20)),
           ],

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../app.dart';
+import '../downloads.dart';
 import '../models.dart';
 import '../motion.dart';
 import '../platform.dart';
@@ -14,6 +15,7 @@ import '../player/player_window.dart';
 import '../player/stream_proxy.dart';
 import '../widgets.dart';
 import 'actor.dart';
+import 'local_downloads.dart';
 import 'ltx.dart';
 import 'reviews.dart';
 
@@ -76,7 +78,8 @@ class _DetailPageState extends State<DetailPage> {
     // a 115 movie: the link and the file's start and end (its index) while the
     // page is read, so 播放 starts at once (on a phone away from home: the link only)
     final cloud = _cloudUrl(0);
-    if (cloud != null) JavStreamProxy.instance.prepare(cloud, headers: App.api.authHeaders, tail: isDesktop || App.api.lan);
+    // (downloaded to this device: played from the file, nothing to get ready)
+    if (cloud != null && DownloadManager.instance.localPath(it.id, 0) == null) JavStreamProxy.instance.prepare(cloud, headers: App.api.authHeaders, tail: isDesktop || App.api.lan);
   }
 
   /// JavHub's 115 route for part [i]; null when it has no 115 source.
@@ -86,6 +89,12 @@ class _DetailPageState extends State<DetailPage> {
     if (src.isEmpty) return null;
     final path = src.split('/').map(Uri.encodeComponent).join('/');
     return App.api.url('/play/ol$path', {'mode': 'direct', 'relay': '0'});
+  }
+
+  /// The movie's subtitles: those downloaded with it, else JavHub's.
+  List<(String, String)> _subtitles() {
+    final local = DownloadManager.instance.localSubs(it.id);
+    return [for (final s in it.subs) (s, local[s] ?? App.api.media(it.id, s))];
   }
 
   Future<void> _loadProgress() async {
@@ -107,7 +116,10 @@ class _DetailPageState extends State<DetailPage> {
 
   void _play(int i, {bool resume = true}) {
     final PlaySource source;
-    if (it.cloud) {
+    final downloaded = DownloadManager.instance.localPath(it.id, i);
+    if (downloaded != null) {
+      source = PlaySource(url: downloaded, cloud: false); // (下载到本地: from this device)
+    } else if (it.cloud) {
       final url = _cloudUrl(i);
       if (url == null) {
         toast(context, '找不到网盘源文件，请先在网页端同步 STRM 片库');
@@ -129,7 +141,7 @@ class _DetailPageState extends State<DetailPage> {
         part: i,
         resume: resume,
         source: source,
-        subtitles: [for (final s in it.subs) (s, App.api.media(it.id, s))],
+        subtitles: _subtitles(),
       ),
     )).then((_) => Future<void>.delayed(const Duration(milliseconds: 600), _loadProgress));
   }
@@ -158,7 +170,7 @@ class _DetailPageState extends State<DetailPage> {
           itemId: it.id,
           part: i,
           source: play,
-          subtitles: [for (final s in it.subs) (s, App.api.media(it.id, s))],
+          subtitles: _subtitles(),
           start: pos,
           from: from,
           lanBase: App.api.lanBase,
@@ -493,6 +505,7 @@ class _DetailPageState extends State<DetailPage> {
                                     label: const Text('从头播放'),
                                   ),
                               ],
+                              DownloadButton(it),
                               OutlinedButton.icon(
                                 onPressed: widget.onSearch == null ? null : () => widget.onSearch!(it.code),
                                 icon: const Icon(Icons.travel_explore_rounded, size: 18),

@@ -7,6 +7,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../app.dart';
+import '../downloads.dart';
 import '../theme.dart';
 import '../window_frame.dart';
 import 'player_page.dart';
@@ -106,10 +107,12 @@ class PlayerWindows {
     if (focus(args.itemId, args.part)) return;
     final p = await Process.start(Platform.resolvedExecutable, ['--player', args.encode()]);
     _open[key] = p;
+    DownloadManager.instance.playing(args.itemId, true); // (local downloads make room)
     unawaited(p.stdout.drain<void>());
     unawaited(p.stderr.drain<void>());
     unawaited(p.exitCode.then((_) {
       _open.remove(key);
+      DownloadManager.instance.playing(args.itemId, false);
       // its 115 stream came through this process: what it still fetched goes with it
       if (args.source.local) JavStreamProxy.instance.release(args.source.url);
       onClosed?.call();
