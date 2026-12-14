@@ -32,6 +32,8 @@ class _FakeCdn {
   bool expired = false;
   Duration delay = const Duration(milliseconds: 20);
   Duration? trickle; // a slow CDN: this long per 64 KiB
+  int Function(int conn)? connStep; // each connection its own speed: bytes per ~16 ms (115's differ)
+  final bytesOn = <int, int>{}; // body bytes sent on each connection
 
   static Future<_FakeCdn> start(Uint8List data) async {
     final cdn = _FakeCdn(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0), data);
@@ -43,6 +45,7 @@ class _FakeCdn {
 
   void _connection(Socket socket) {
     connections++;
+    final conn = connections;
     var buf = <int>[];
     var open = true;
     void Function()? onGone;
@@ -66,12 +69,12 @@ class _FakeCdn {
         if (end < 0) break;
         final head = latin1.decode(buf.sublist(0, end));
         buf = buf.sublist(end + 4);
-        queue = queue.then((_) => open ? _answer(socket, head, () => open, (f) => onGone = f) : null).catchError((_) {});
+        queue = queue.then((_) => open ? _answer(socket, head, () => open, (f) => onGone = f, conn) : null).catchError((_) {});
       }
     }, onDone: gone, onError: (_) => gone());
   }
 
-  Future<void> _answer(Socket socket, String head, bool Function() open, void Function(void Function()?) onGone) async {
+  Future<void> _answer(Socket socket, String head, bool Function() open, void Function(void Function()?) onGone, int conn) async {
     requests++;
     final lines = head.split('\r\n');
     final h = <String, String>{};
@@ -130,7 +133,16 @@ class _FakeCdn {
       final slow = crawl > 0;
       if (slow) crawl--;
       final t = slow ? const Duration(milliseconds: 200) : trickle;
-      if (t == null) {
+      final step = slow ? null : connStep?.call(conn);
+      if (step != null) {
+        for (var p = start; p <= end && open(); p += step) {
+          final e = math.min(end + 1, p + step);
+          socket.add(Uint8List.sublistView(data, p, e));
+          bytesOn[conn] = (bytesOn[conn] ?? 0) + e - p;
+          await socket.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 16));
+        }
+      } else if (t == null) {
         socket.add(Uint8List.sublistView(data, start, end + 1));
         await socket.flush();
       } else {
@@ -710,4 +722,33 @@ void main() {
     // not an MP4
     expect(mp4IndexStart(Uint8List.fromList(List.filled(64, 0x47)), 1 << 30), isNull);
   });
+
+  test('reading on, slow connections are not kept: the cache fills on fast ones', () async {
+    final data = Uint8List(160 << 20); // (a movie is GBs: the first seconds, before a switch, are a small part)
+    final cdn = await _FakeCdn.start(data)
+      // the first four connections (the player's two and its two spares) ~4 MB/s, every
+      // later one ~20 MB/s (bytes per ~16 ms tick: Windows' timers tick that often). 5x
+      // slower would count as crawling (dropped at once, old code too); this is not.
+      ..connStep = (n) => n <= 4 ? 64 << 10 : 320 << 10;
+    final gw = await _gateway(cdn, [], size: data.length);
+    final proxy = JavStreamProxy(chunkSize: 1 << 20, userAgent: _ua, isCloud: (u) => u.port == cdn.server.port);
+    try {
+      final local = await proxy.wrap('http://127.0.0.1:${gw.port}/play/ol/115/cloud/x.mp4');
+      final client = HttpClient();
+      final req = await client.getUrl(Uri.parse(local));
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+      final res = await req.close();
+      var got = 0;
+      await res.forEach((b) => got += b.length);
+      client.close(force: true);
+      expect(got, data.length);
+      // the slow ones were let go of: most of the file came on fast connections
+      final slow = [for (var n = 1; n <= 4; n++) cdn.bytesOn[n] ?? 0].fold(0, (a, b) => a + b);
+      expect(slow, lessThan(data.length ~/ 2), reason: 'per connection: ${cdn.bytesOn}');
+    } finally {
+      await proxy.close();
+      await gw.close(force: true);
+      await cdn.server.close();
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
 }

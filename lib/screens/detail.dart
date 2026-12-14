@@ -15,6 +15,7 @@ import '../player/player_window.dart';
 import '../player/stream_proxy.dart';
 import '../widgets.dart';
 import 'actor.dart';
+import 'cast.dart';
 import 'local_downloads.dart';
 import 'ltx.dart';
 import 'reviews.dart';
@@ -506,6 +507,7 @@ class _DetailPageState extends State<DetailPage> {
                                   ),
                               ],
                               DownloadButton(it),
+                              CastButton(it, resumeAt: (i) => (_progress[i]?.resumable ?? false) ? Duration(seconds: _progress[i]!.pos.floor()) : null),
                               OutlinedButton.icon(
                                 onPressed: widget.onSearch == null ? null : () => widget.onSearch!(it.code),
                                 icon: const Icon(Icons.travel_explore_rounded, size: 18),

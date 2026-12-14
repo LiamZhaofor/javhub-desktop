@@ -30,6 +30,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private var pipChannel: MethodChannel? = null
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private var mediaChannel: MethodChannel? = null
 
     // the small window (picture in picture): allowed while a movie plays, entered on going home
@@ -103,6 +104,18 @@ class MainActivity : FlutterActivity() {
         }
         // Local downloads: whether the network now is a metered one (mobile data, a phone's hotspot).
         MethodChannel(messenger, "javhub/net").setMethodCallHandler { call, result ->
+            if (call.method == "multicastLock") {
+                // 投屏: finding TVs (SSDP). Wi-Fi drops multicast to save power unless an app
+                // holds this; held only while searching.
+                try {
+                    val on = call.argument<Boolean>("on") ?: false
+                    val lock = multicastLock ?: (applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager)
+                        .createMulticastLock("javhub-cast").also { it.setReferenceCounted(false); multicastLock = it }
+                    if (on) lock.acquire() else if (lock.isHeld) lock.release()
+                } catch (_: Exception) {}
+                result.success(null)
+                return@setMethodCallHandler
+            }
             if (call.method != "metered") {
                 result.notImplemented()
                 return@setMethodCallHandler

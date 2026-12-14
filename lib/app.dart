@@ -12,6 +12,7 @@ import 'api.dart';
 import 'downloads.dart';
 import 'motion.dart';
 import 'platform.dart';
+import 'screens/cast.dart';
 import 'screens/home.dart';
 import 'screens/jobs.dart';
 import 'screens/library.dart';
@@ -377,7 +378,19 @@ class _ShellState extends State<Shell> {
       return Scaffold(
         // pages scroll on under the bar, which floats over them as frosted glass
         extendBody: true,
-        body: WithNetBanner(compact: true, child: FadeIndexedStack(index: _tab, children: pages)),
+        body: Stack(children: [
+          WithNetBanner(compact: true, child: FadeIndexedStack(index: _tab, children: pages)),
+          // 投屏: a movie on a TV, above the floating bar (the body's own padding: the bar's
+          // height in it, as the body runs on under the bar)
+          Builder(
+            builder: (context) => Positioned(
+              left: 0,
+              right: 0,
+              bottom: MediaQuery.paddingOf(context).bottom + 12,
+              child: const Center(child: CastBar()),
+            ),
+          ),
+        ]),
         bottomNavigationBar: _GlassNavBar(
           selected: _tab,
           badges: {if (_activeJobs > 0) 3: '$_activeJobs', if (_newReleases > 0) 4: '$_newReleases'},
@@ -444,7 +457,10 @@ class _ShellState extends State<Shell> {
               ),
             ),
             Expanded(
-              child: WithNetBanner(compact: false, child: FadeIndexedStack(index: _tab, children: pages)),
+              child: Stack(children: [
+                WithNetBanner(compact: false, child: FadeIndexedStack(index: _tab, children: pages)),
+                const Positioned(right: 24, bottom: 20, child: CastBar()), // 投屏: a movie on a TV
+              ]),
             ),
           ],
         ),

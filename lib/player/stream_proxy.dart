@@ -574,7 +574,24 @@ class JavStreamProxy {
       t.lastGot = t.got;
       t.recent = t.recent < 0 ? rate : t.recent * 0.5 + rate * 0.5;
     }
+    // the fastest connection lately, from requests running steadily (past their first
+    // 1.5 s: a short answer that came in one burst would make every one look slow)
+    s.bestSeen *= 0.99;
+    for (final t in s.transfers) {
+      final first = t.firstByte;
+      if (first == null || t.watch.elapsedMilliseconds - first < 1500) continue;
+      s.bestSeen = math.max(s.bestSeen, t.recent);
+      // a connection tried for a faster one: was it? Three times not, and no more are
+      // tried (the line itself is what is slow - a hotel's, 115 slowing the account)
+      final from = s.triedFrom;
+      if (from != null && !t.reused && !t.judged) {
+        t.judged = true;
+        s.triedFrom = null;
+        s.misses = t.recent >= from * 1.5 ? 0 : s.misses + 1;
+      }
+    }
     if (_unstick(s, _readerOf(s))) return;
+    if (_steady(s)) _retireSlow(s);
     final good = s.goodRate;
     for (final t in [...s.transfers]) {
       final first = t.firstByte;
@@ -587,6 +604,65 @@ class JavStreamProxy {
       trace('chunks ${t.at}-${t.last}: crawling (${(t.recent / 1048.576).toStringAsFixed(1)} MB/s), on a new connection');
       _abort(t); // (what it got stays; the rest is asked for again)
     }
+  }
+
+  /// Reading on (nobody waiting): a request on a connection far slower than the
+  /// other one now (under half), or than the fastest one lately (under 40%), keeps
+  /// its answer, but its connection is closed when the answer ends - the next request
+  /// goes on a new one. 115's connections each stay as fast as they are (most ~4-7
+  /// MB/s, now and then one at 20-30), so this soon has the cache filling on fast
+  /// ones, as 下载到本地 does. Around a seek connections are kept: a new one takes
+  /// a handshake more. With no fast one seen yet, ordinary ones are let go of now and
+  /// then too, to find one.
+  void _retireSlow(_Session s) {
+    final best = s.bestSeen;
+    for (final t in s.transfers) {
+      final first = t.firstByte;
+      final resp = t.response;
+      // (a new connection's first second or so is slow start: not judged on it)
+      if (first == null || resp == null || resp.retire || t.recent < 0 || t.watch.elapsedMilliseconds - first < 1500) continue;
+      var other = 0.0;
+      for (final o in s.transfers) {
+        final f = o.firstByte;
+        if (o != t && f != null && o.watch.elapsedMilliseconds - f >= 1500) other = math.max(other, o.recent);
+      }
+      final slow = t.recent < other * 0.5 || t.recent < best * 0.4;
+      // none fast yet (best under ~12 MB/s): an ordinary one is let go of too, now and
+      // then, to try another (at most 6 a minute, 4 s apart: a new one costs a handshake)
+      // (only well past where it began - a seek right after the start is common - and
+      // 4 s apart, so a seek mostly finds the connections warm)
+      final r = _readerOf(s);
+      final settled = r != null && (r.chunk - r.first) * chunkSize >= _fishAfter;
+      final fish = !slow && settled && s.misses < 3 && t.recent < _fastEnough && best < _fastEnough && _mayTry(s);
+      if (slow || fish) {
+        resp.retire = true;
+        if (fish) s.triedFrom = t.recent;
+        // (idle ones known to be as slow go too: the next request is on a new one)
+        _cdn.dropIdle(s.cdn, below: math.max(t.recent * 1.5, best * 0.4));
+        // a warm one ready meanwhile: a seek now finds one (and the next request too)
+        _cdn.warm(s.cdn, spares: maxUpstream);
+        trace('chunks ${t.at}-${t.last}: slow connection (${(t.recent / 1048.576).toStringAsFixed(1)} MB/s), not kept');
+      }
+    }
+  }
+
+  /// Bytes per ms of a fast connection (~12 MB/s).
+  static const _fastEnough = 12 * 1048.576;
+
+  /// How far mpv reads on from where it began before ordinary connections are tried away.
+  static const _fishAfter = 20 << 20;
+
+  bool _mayTry(_Session s) {
+    final since = s.triesSince;
+    if (since == null || DateTime.now().difference(since) > const Duration(minutes: 1)) {
+      s.triesSince = DateTime.now();
+      s.tries = 0;
+    }
+    final last = s.lastTry;
+    if (s.tries >= 6 || (last != null && DateTime.now().difference(last) < const Duration(seconds: 4))) return false;
+    s.tries++;
+    s.lastTry = DateTime.now();
+    return true;
   }
 
   /// mpv waits on a chunk whose request is stuck - its connection still opening
@@ -1243,6 +1319,9 @@ class _Transfer {
 
   /// Its connection had carried a request before (it is up to speed).
   bool reused = false;
+
+  /// Its speed was compared with the connection let go of before it.
+  bool judged = false;
   final watch = Stopwatch()..start();
 
   /// When its first body byte came (ms on [watch]), and how many came since.
@@ -1327,6 +1406,19 @@ class _Session {
   Timer? watchdog;
   int restarts = 0;
   DateTime? restartsSince;
+
+  /// Connections let go of to try a new one (none fast yet), since when.
+  int tries = 0;
+  DateTime? triesSince;
+  DateTime? lastTry;
+
+  /// Bytes per ms of the fastest request running steadily lately (fades).
+  double bestSeen = 0;
+
+  /// A connection let go of to try another: its speed (until the next one is measured),
+  /// and how many tries in a row brought no faster one.
+  double? triedFrom;
+  int misses = 0;
   var _changed = Completer<void>();
 
   /// A request started or ended, or a chunk came in.
@@ -1432,6 +1524,14 @@ class CdnClient {
 
   String _key(Uri url) => '${url.scheme}://${url.host}:${url.port}';
 
+  /// Closes the idle connections to [url] measured slower than [below] (bytes per ms).
+  void dropIdle(Uri url, {required double below}) {
+    for (final c in [...?_idle[_key(url)]]) {
+      final r = c.rate;
+      if (r != null && r < below) c.destroy(); // (leaves the pool)
+    }
+  }
+
   /// A connection to [url] is open and free.
   bool hasIdle(Uri url) => _idle[_key(url)]?.isNotEmpty ?? false;
 
@@ -1449,6 +1549,8 @@ class CdnClient {
   }
 
   /// [rate] (bytes per ms) is that of one of the fast connections to [url].
+  /// Bytes per ms of the fastest connection to [url] lately; null: none measured.
+
   bool isFast(Uri url, double rate) {
     final key = _key(url);
     final best = _best[key], typical = _typical[key];
@@ -1655,6 +1757,9 @@ class CdnResponse {
   int _left = 0; // body bytes to come (-1: until the connection closes)
   bool _ended = false;
   bool _aborted = false;
+
+  /// Its connection is closed when it ends, not kept for the next request (a slow one).
+  bool retire = false;
   Object? _error;
   bool Function(Uint8List)? _onData;
   Completer<void>? _done;
@@ -1800,7 +1905,7 @@ class CdnResponse {
       _conn.measured = true;
     }
     _conn.answers++;
-    _conn._ended(this, keepAlive);
+    _conn._ended(this, keepAlive && !retire);
     final d = _done;
     if (d != null && !d.isCompleted) d.complete();
   }
