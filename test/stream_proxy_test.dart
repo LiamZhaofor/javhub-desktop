@@ -140,6 +140,7 @@ class _FakeCdn {
           socket.add(Uint8List.sublistView(data, p, e));
           bytesOn[conn] = (bytesOn[conn] ?? 0) + e - p;
           await socket.flush();
+          if (e > end) break; // (all sent: a finished request does not count any more)
           await Future<void>.delayed(const Duration(milliseconds: 16));
         }
       } else if (t == null) {
@@ -184,6 +185,36 @@ Future<HttpServer> _gateway(_FakeCdn cdn, List<Map<String, String?>> seen, {int?
     await res.close();
   });
   return server;
+}
+
+/// An MP4's index (moov, with an ftyp in front): 100 s of picture at 100 KB/s and sound at
+/// 20 KB/s, in chunks of a second, each where [picture] / [sound] say.
+Uint8List _index(int Function(int s) picture, int Function(int s) sound, {bool wide = false, int moreFirst = 0}) {
+  List<int> u32(int n) => [n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255];
+  List<int> box(String type, List<int> body) => [...u32(body.length + 8), ...ascii.encode(type), ...body];
+  List<int> track(String kind, int perSecond, int bytes, int Function(int s) at) => box('trak', [
+    ...box('tkhd', List.filled(84, 0)),
+    ...box('mdia', [
+      ...box('mdhd', [...u32(0), ...u32(0), ...u32(0), ...u32(1000), ...u32(100000), ...u32(0)]),
+      ...box('hdlr', [...u32(0), ...u32(0), ...ascii.encode(kind), ...List.filled(13, 0)]),
+      ...box('minf', box('stbl', [
+        ...box('stts', [...u32(0), ...u32(1), ...u32(100 * perSecond), ...u32(1000 ~/ perSecond)]),
+        // (the last chunks told on their own, as a real one does)
+        ...box('stsc', [...u32(0), ...u32(2), ...u32(1), ...u32(perSecond), ...u32(1), ...u32(90), ...u32(perSecond), ...u32(1)]),
+        ...box('stsz', [...u32(0), ...u32(0), ...u32(100 * perSecond), for (var i = 0; i < 100 * perSecond; i++) ...u32(bytes ~/ perSecond)]),
+        ...box(wide ? 'co64' : 'stco', [...u32(0), ...u32(100), for (var i = 0; i < 100; i++) ...[if (wide) ...u32(0), ...u32(at(i))]]),
+      ])),
+    ]),
+  ]);
+  return Uint8List.fromList([
+    ...box('ftyp', ascii.encode('isom0000')),
+    if (moreFirst > 0) ...box('free', List.filled(moreFirst, 0)),
+    ...box('moov', [
+      ...box('mvhd', List.filled(100, 0)),
+      ...track('vide', 25, 100000, picture),
+      ...track('soun', 50, 20000, sound),
+    ]),
+  ]);
 }
 
 Future<Uint8List> _get(String url, String range) async {
@@ -751,4 +782,94 @@ void main() {
       await cdn.server.close();
     }
   }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test("an MP4's index tells whether its sound is far from its picture", () {
+    const size = 12000000;
+    Mp4Layout read(int Function(int s) picture, int Function(int s) sound, {bool wide = false}) => mp4Layout(_index(picture, sound, wide: wide), size)!;
+    // a second of picture, a second of sound, and so on: as most are
+    final usual = read((s) => s * 120000, (s) => s * 120000 + 100000);
+    expect(usual.apart, isFalse);
+    expect(usual.rate, closeTo(120000, 1));
+    // all the sound after all the picture (or before)
+    expect(read((s) => s * 100000, (s) => 10000000 + s * 20000).apart, isTrue);
+    expect(read((s) => 2000000 + s * 100000, (s) => s * 20000, wide: true).apart, isTrue);
+    // the sound 20 s of file behind; and 1 s, which mpv reads on over
+    expect(read((s) => s * 120000, (s) => (s + 20) * 120000 + 100000).apart, isTrue);
+    expect(read((s) => s * 120000, (s) => (s + 1) * 120000 + 100000).apart, isFalse);
+    // cut short, or something else: no telling, and nothing thrown
+    final whole = _index((s) => s * 120000, (s) => s * 120000);
+    for (final n in [0, 7, 40, 300, whole.length ~/ 2]) {
+      expect(mp4Layout(Uint8List.sublistView(whole, 0, n), size), isNull, reason: '$n bytes');
+    }
+    expect(mp4Layout(Uint8List.fromList(List.generate(5000, (i) => i * 7 & 255)), size), isNull);
+    // where it is in the file
+    expect(mp4Index(whole, size), (16, whole.length));
+    expect(mp4Index(Uint8List.fromList([0, 0, 0, 16, ...ascii.encode('ftypisom0000'), 0, 0, 16, 0, ...ascii.encode('mdat')]), 9999), (16 + 4096, 9999));
+  });
+
+  for (final (name, front) in [('at its start', true), ('at its end', false)]) {
+    test('the player asks how a movie is laid out: its index $name', () async {
+      // (the index over a few chunks, not beginning where one does)
+      const many = 3000;
+      Future<int?> ask(bool apart) async {
+        final index = _index((s) => apart ? s * 100000 : s * 120000, (s) => apart ? 10000000 + s * 20000 : s * 120000 + 100000);
+        final data = Uint8List(12000000 + many);
+        if (front) {
+          data.setAll(0, _index((s) => apart ? s * 100000 : s * 120000, (s) => apart ? 10000000 + s * 20000 : s * 120000 + 100000, moreFirst: many));
+        } else {
+          final at = data.length - index.length;
+          data.setAll(0, [0, 0, 0, 16, ...ascii.encode('ftypisom0000')]);
+          ByteData.sublistView(data).setUint32(16, at - 16);
+          data
+            ..setAll(20, ascii.encode('mdat'))
+            ..setAll(at, index);
+        }
+        final cdn = await _FakeCdn.start(data);
+        final gw = await _gateway(cdn, [], size: data.length);
+        final proxy = JavStreamProxy(chunkSize: 16 << 10, userAgent: _ua, isCloud: (u) => u.port == cdn.server.port);
+        try {
+          final local = await proxy.wrap('http://127.0.0.1:${gw.port}/play/ol/115/cloud/x.mp4');
+          return await soundApart(local);
+        } finally {
+          await proxy.close();
+          await gw.close(force: true);
+          await cdn.server.close();
+        }
+      }
+
+      expect(await ask(true), 300);
+      expect(await ask(false), isNull);
+    });
+  }
+
+  test('the sound read on its own: neither read ends the other, and nothing comes twice', () async {
+    final data = Uint8List(64 << 20);
+    for (var i = 0; i < data.length; i += 3) {
+      data[i] = i * 31 + (i >> 11);
+    }
+    final cdn = await _FakeCdn.start(data)..connStep = (_) => 192 << 10; // ~12 MB/s each
+    final gw = await _gateway(cdn, [], size: data.length);
+    final proxy = JavStreamProxy(chunkSize: 1 << 20, cacheBytes: 24 << 20, userAgent: _ua, isCloud: (u) => u.port == cdn.server.port);
+    try {
+      final local = await proxy.wrap('http://127.0.0.1:${gw.port}/play/ol/115/cloud/x.mp4');
+      final sound = '$local?lane=1';
+      const mb = 1 << 20;
+      final picture = _get(local, 'bytes=0-${24 * mb - 1}');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final first = await _get(sound, 'bytes=${40 * mb + 5000}-${43 * mb - 1}');
+      final next = await _get(sound, 'bytes=${50 * mb + 777}-${52 * mb - 1}'); // (it seeks: the picture reads on)
+      expect(first, Uint8List.sublistView(data, 40 * mb + 5000, 43 * mb));
+      expect(next, Uint8List.sublistView(data, 50 * mb + 777, 52 * mb));
+      expect(await picture, Uint8List.sublistView(data, 0, 24 * mb));
+      expect(cdn.peak, lessThanOrEqualTo(2), reason: 'refused ${cdn.refusals} of ${cdn.requests}');
+      expect(cdn.refusals, 0);
+      // 29 MB read; ahead of it at most: the picture's 16 chunks, the sound's 3 (twice)
+      final sent = cdn.bytesOn.values.fold(0, (a, b) => a + b);
+      expect(sent, lessThan((29 + 16 + 6 + 2) * mb));
+    } finally {
+      await proxy.close();
+      await gw.close(force: true);
+      await cdn.server.close();
+    }
+  }, timeout: const Timeout(Duration(minutes: 1)));
 }

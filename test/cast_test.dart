@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -11,6 +12,7 @@ import 'package:javhub_desktop/models.dart';
 class FakeTv {
   late RawDatagramSocket udp;
   late HttpServer http;
+  late int httpPort; // (kept: the server may be gone, the answers not)
   final actions = <String>[];
   String uri = '';
   String meta = '';
@@ -19,29 +21,38 @@ class FakeTv {
   DateTime? playingSince;
   double speed = 100;
   String refuse = ''; // an action answered with a UPnP error
+  bool renderer = true; // false: it answers, but can't be sent a movie (a router, a TV that only mirrors)
   int searches = 0;
 
   Duration get now => playingSince == null ? pos : pos + DateTime.now().difference(playingSince!) * speed;
 
   Future<void> start() async {
     http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    httpPort = http.port;
     http.listen(_http);
     udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
     udp.listen((e) {
       if (e != RawSocketEvent.read) return;
-      final d = udp.receive();
-      if (d == null) return;
-      final msg = latin1.decode(d.data);
-      if (!msg.startsWith('M-SEARCH')) return;
-      searches++;
-      final st = RegExp(r'ST: (.+)\r\n').firstMatch(msg)![1];
-      udp.send(
-        latin1.encode('HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\n'
-            'LOCATION: http://127.0.0.1:${http.port}/dev/desc.xml\r\nST: $st\r\nUSN: uuid:tv-1::$st\r\n\r\n'),
-        d.address,
-        d.port,
-      );
+      for (Datagram? d; (d = udp.receive()) != null;) {
+        final msg = latin1.decode(d!.data);
+        if (!msg.startsWith('M-SEARCH')) continue;
+        searches++;
+        final st = RegExp(r'ST: (.+)\r\n').firstMatch(msg)![1];
+        unawaited(_answer(
+          latin1.encode('HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\n'
+              'LOCATION: http://127.0.0.1:$httpPort/dev/desc.xml\r\nST: $st\r\nUSN: uuid:tv-1::$st\r\n\r\n'),
+          d.address,
+          d.port,
+        ));
+      }
     });
+  }
+
+  // (one datagram at a time on Windows: tried until it goes)
+  Future<void> _answer(List<int> bytes, InternetAddress to, int port) async {
+    for (var i = 0; i < 40 && udp.send(bytes, to, port) == 0; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
   }
 
   Future<void> close() async {
@@ -64,8 +75,8 @@ class FakeTv {
 <friendlyName>客厅的电视 &amp; 盒子</friendlyName><manufacturer>Fake</manufacturer><modelName>TV 1</modelName>
 <UDN>uuid:tv-1</UDN><serviceList>
 <service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>RC/control</controlURL></service>
-<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>
-<controlURL>AVTransport/control</controlURL><eventSubURL>AVTransport/event</eventSubURL></service>
+${renderer ? '''<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>
+<controlURL>AVTransport/control</controlURL><eventSubURL>AVTransport/event</eventSubURL></service>''' : ''}
 </serviceList></device></root>''');
       await res.close();
       return;
@@ -151,13 +162,33 @@ void main() {
         'http://192.168.31.11:8930/s/ab12/ol/115/a%20b.mp4');
   });
 
+  test('the search says what answered: a device that only mirrors is no TV to send a movie to', () async {
+    final tv = FakeTv()..renderer = false;
+    await tv.start();
+    try {
+      final d = await discover(nets: [IoDlnaNet(targets: [InternetAddress.loopbackIPv4], port: tv.udp.port)], timeout: const Duration(milliseconds: 500));
+      expect(d.devices, isEmpty);
+      expect(d.responders, 1);
+      expect(d.others, 1);
+      expect(d.unreachable, 0);
+      // gone before its description is read: an answer, but no TV reached
+      tv.renderer = true;
+      await tv.http.close(force: true);
+      final d2 = await discover(nets: [IoDlnaNet(targets: [InternetAddress.loopbackIPv4], port: tv.udp.port)], timeout: const Duration(milliseconds: 300));
+      expect(d2.devices, isEmpty);
+      expect(d2.unreachable, 1);
+    } finally {
+      await tv.close();
+    }
+  });
+
   test('a TV is found, given a movie, played, paused, moved in, stopped', () async {
     final tv = FakeTv();
     await tv.start();
     try {
       final found = await discoverRenderers(targets: [InternetAddress.loopbackIPv4], port: tv.udp.port, timeout: const Duration(milliseconds: 600));
-      expect(found, hasLength(1)); // (two answers per search, sent twice: one TV)
-      expect(tv.searches, greaterThanOrEqualTo(2));
+      expect(found, hasLength(1)); // (an answer to each of the searches: one TV)
+      expect(tv.searches, greaterThanOrEqualTo(4)); // (renderers, AVTransport, root devices, all)
       final d = found.single;
       expect(d.name, '客厅的电视 & 盒子');
       expect(d.detail, 'Fake TV 1');

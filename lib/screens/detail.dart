@@ -134,7 +134,7 @@ class _DetailPageState extends State<DetailPage> {
       unawaited(_playInWindow(i, source, resume));
       return;
     }
-    Navigator.of(context).push(MaterialPageRoute<void>(
+    Navigator.of(context).push(MaterialPageRoute<String>(
       builder: (_) => PlayerPage(
         title: it.videos.length > 1 ? '${it.folder} (${i + 1})' : it.folder,
         code: it.code,
@@ -143,8 +143,13 @@ class _DetailPageState extends State<DetailPage> {
         resume: resume,
         source: source,
         subtitles: _subtitles(),
+        item: it,
       ),
-    )).then((_) => Future<void>.delayed(const Duration(milliseconds: 600), _loadProgress));
+    )).then((how) {
+      // 投屏 from the player: it plays on the TV now; its controls here
+      if (how == 'cast' && mounted) unawaited(showCastControls(context));
+      return Future<void>.delayed(const Duration(milliseconds: 600), _loadProgress);
+    });
   }
 
   /// Windows: the movie plays in a window of its own. The stream is got ready here
@@ -507,7 +512,12 @@ class _DetailPageState extends State<DetailPage> {
                                   ),
                               ],
                               DownloadButton(it),
-                              CastButton(it, resumeAt: (i) => (_progress[i]?.resumable ?? false) ? Duration(seconds: _progress[i]!.pos.floor()) : null),
+                              // (a phone: 投屏 is the player's; here only while it plays on a TV)
+                              CastButton(
+                                it,
+                                onlyWhileCasting: !isDesktop,
+                                resumeAt: (i) => (_progress[i]?.resumable ?? false) ? Duration(seconds: _progress[i]!.pos.floor()) : null,
+                              ),
                               OutlinedButton.icon(
                                 onPressed: widget.onSearch == null ? null : () => widget.onSearch!(it.code),
                                 icon: const Icon(Icons.travel_explore_rounded, size: 18),

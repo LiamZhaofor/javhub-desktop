@@ -10,6 +10,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../screens/cast.dart';
 import '../app.dart';
 import '../downloads.dart';
 import '../models.dart';
@@ -96,7 +97,11 @@ class PlayerPage extends StatefulWidget {
     this.subtitles = const [],
     this.startAt,
     this.windowed = false,
+    this.item,
   });
+
+  /// The library item itself (a phone's player: 投屏 from here).
+  final LibraryItem? item;
 
   /// Where to start, already worked out (seconds, device); null: look it up.
   final (int, String)? startAt;
@@ -412,16 +417,31 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         headers = const {}; // loopback: no login needed
       }
     }
+    // a movie with its sound far from its picture in the file: mpv reads the sound on its own
+    // (told from the file's index, which mpv waits for just the same)
+    final apart = _proxied != null || widget.source.local ? soundApart(url) : Future<int?>.value();
     final (start, from) = await startAt;
     trace('start position $start');
     if (!mounted || _left) return;
     setState(() => _status = '正在缓冲…');
+    var told = false;
+    final secs = await apart.then((v) {
+      told = true;
+      return v;
+    }).timeout(const Duration(milliseconds: 1500), onTimeout: () => null);
+    if (!mounted || _left) return;
+    if (secs != null) await _soundAlone(url, secs, opened: false);
     try {
       await _player.open(Media(url, httpHeaders: headers, start: start > 0 ? Duration(seconds: start) : null));
       trace('opened');
     } catch (e) {
       if (mounted) setState(() => _error = '无法打开视频: $e');
       return;
+    }
+    if (!told) {
+      unawaited(apart.then((v) async {
+        if (v != null && mounted && !_left) await _soundAlone(url, v, opened: true);
+      }).catchError((Object _) {}));
     }
     await _tools.init();
     if (_testAccel) unawaited(_accelTest());
@@ -433,6 +453,25 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       await _tools.loadRemoteFile(name, subUrl, App.api.authHeaders);
     }
     if (_tools.settings.autoSubtitle && widget.subtitles.isEmpty) unawaited(_autoSubtitle());
+  }
+
+  /// The sound is read on its own, next to the picture (see [soundApart]); both [secs]
+  /// ahead at most.
+  bool _soundIsAlone = false;
+
+  Future<void> _soundAlone(String url, int secs, {required bool opened}) async {
+    final sound = Uri.parse(url).replace(queryParameters: {'lane': '1'}).toString();
+    final mpv = _player.platform;
+    if (mpv is! NativePlayer) return;
+    try {
+      // (change-list: a plain audio-files would be cut at the URL's ":" on Android and Linux)
+      await mpv.command(opened ? ['audio-add', sound, 'select'] : ['change-list', 'audio-files', 'append', sound]);
+      await _tools.setProperty('cache-secs', '$secs');
+      _soundIsAlone = true;
+      trace('sound on its own, $secs s ahead');
+    } catch (e) {
+      trace('sound on its own: $e'); // (it plays as before, jumping between the two)
+    }
   }
 
   /// 设置 → 自动加载在线字幕: a movie without subtitles of its own gets the first
@@ -499,6 +538,24 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   }
 
   static String get _device => platformName;
+
+  /// 投屏: this part, from where it is now, on a TV picked; then this page closes (the TV
+  /// plays it now, and the movie's page shows its controls). Paused while a TV is picked.
+  Future<void> _cast() async {
+    final it = widget.item;
+    if (it == null) return;
+    _panel.value = null;
+    final was = _player.state.playing;
+    if (was) unawaited(_player.pause());
+    final at = _player.state.position;
+    final started = await pickAndCast(context, it, part: widget.part, resumeAt: (_) => at, choosePart: false);
+    if (!mounted) return;
+    if (!started) {
+      if (was) unawaited(_player.play());
+      return;
+    }
+    Navigator.of(context).pop('cast');
+  }
 
   /// Where to resume next time (also saved during playback: closing the window
   /// skips dispose()).
@@ -1022,7 +1079,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   Widget _settingsPanel(VideoState state) => StreamBuilder<Track>(
     stream: _player.stream.track,
     builder: (_, _) {
-      final audio = _player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
+      var audio = _player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
+      // (read on their own, the same ones come twice: the second half)
+      if (_soundIsAlone) audio = audio.sublist(audio.length ~/ 2);
       return SizedBox(
         width: 320,
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -1232,6 +1291,12 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         child: Text(widget.title, overflow: TextOverflow.ellipsis,
             style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
       ),
+      if (widget.item != null)
+        IconButton(
+          tooltip: '投屏',
+          icon: const Icon(Icons.cast_rounded, color: Colors.white),
+          onPressed: () => unawaited(_cast()),
+        ),
       if (_android != null)
         IconButton(
           tooltip: '小窗播放',

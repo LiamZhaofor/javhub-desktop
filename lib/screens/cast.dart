@@ -1,69 +1,85 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../cast/cast_session.dart';
 import '../cast/dlna.dart';
 import '../models.dart';
 import '../widgets.dart';
 
-const _net = MethodChannel('javhub/net');
-
-/// Finds the TVs on this network. Android: Wi-Fi drops multicast to save power unless
-/// an app holds its "multicast lock" - held while searching only.
-Future<List<DlnaDevice>> findTvs() async {
-  if (Platform.isAndroid) {
-    try {
-      await _net.invokeMethod<void>('multicastLock', {'on': true});
-    } catch (_) {}
-  }
-  try {
-    final found = await discoverRenderers();
-    final last = CastSession.instance.lastDevice;
-    if (last != null) found.sort((a, b) => (a.id == last ? 0 : 1) - (b.id == last ? 0 : 1));
-    return found;
-  } finally {
-    if (Platform.isAndroid) {
-      try {
-        await _net.invokeMethod<void>('multicastLock', {'on': false});
-      } catch (_) {}
-    }
-  }
+/// Finds the TVs on this network (the one used last first), and what the search went by.
+Future<DlnaDiscovery> findTvs() async {
+  final d = await discover();
+  final last = d.devices.indexWhere((t) => t.id == CastSession.instance.lastDevice);
+  if (last > 0) d.devices.insert(0, d.devices.removeAt(last));
+  return d;
 }
 
 /// How the TVs are found (tests: TVs of their own, no network).
 @visibleForTesting
-Future<List<DlnaDevice>> Function() tvFinder = findTvs;
+Future<DlnaDiscovery> Function() tvFinder = findTvs;
 
-/// 投屏: picks a TV (and which part, and whether to go on from where it was left), then
-/// plays it there and shows the controls.
-Future<void> castItem(BuildContext context, LibraryItem it, {int part = 0, Duration? Function(int part)? resumeAt}) async {
+/// No TV found: why, as far as the search can tell, and what to do.
+List<String> castHints(DlnaDiscovery d) => [
+  if (d.wifi == false && d.via.isEmpty) '手机没有连接 Wi-Fi：先连上电视所在的 Wi-Fi（酒店房间里常常有专门的投屏 Wi-Fi）。',
+  if (d.vpn == true) '手机开着 VPN 或代理：先把它关掉再找。',
+  if (d.responders == 0)
+    '这个网络里没有任何设备回应：电视要打开投屏功能（「无线投屏」「DLNA」，有的电视要先打开投屏应用）；'
+        '酒店、公司的普通 Wi-Fi 常常不让设备之间互相连接。',
+  if (d.responders > 0 && d.others > 0)
+    '有 ${d.responders} 台设备回应，但都不能接收 DLNA 投屏。手机自带的「屏幕投射」（屏幕镜像）走的是 Miracast，'
+        'JavHub 用不了这种方式；可以看看电视上有没有「DLNA」「无线投屏」之类的开关，'
+        '或者先用手机自带的投屏把屏幕镜像过去，再在 JavHub 里全屏播放。',
+  if (d.unreachable > 0) '有 ${d.unreachable} 台设备回应了，但读不到它的信息（连不上它）。',
+];
+
+/// What the search went by, for telling why (and for a screenshot).
+String castDetails(DlnaDiscovery d) => '查找详情：${[
+  if (d.via.isEmpty) '没有可用的网络' else '经 ${d.via.join('、')}',
+  if (d.wifi == true && d.internet == false) 'Wi-Fi 没有互联网',
+  if (d.wifi == true && d.isDefault == false) '上网走的不是这个 Wi-Fi',
+  if (d.vpn == true) '开着 VPN',
+  '${d.responders} 台设备回应',
+  if (d.others > 0) '${d.others} 台不支持 DLNA',
+  if (d.unreachable > 0) '${d.unreachable} 台连不上',
+  ...d.problems.take(2),
+].join(' · ')}';
+
+/// Picks a TV (and which part, and whether to go on from where it was left) and starts the
+/// movie there; true once started (the controls are the caller's to show).
+Future<bool> pickAndCast(BuildContext context, LibraryItem it, {int part = 0, Duration? Function(int part)? resumeAt, bool choosePart = true}) async {
   final picked = await showDialog<(DlnaDevice, int, bool)>(
     context: context,
-    builder: (_) => _TvPicker(item: it, part: part, resumeAt: resumeAt),
+    builder: (_) => _TvPicker(item: it, part: part, resumeAt: resumeAt, choosePart: choosePart),
   );
-  if (picked == null || !context.mounted) return;
+  if (picked == null) return false;
   final (tv, p, resume) = picked;
   final from = resume ? (resumeAt?.call(p) ?? Duration.zero) : Duration.zero;
   unawaited(CastSession.instance.start(it, p, tv, from: from));
-  await showCastControls(context);
+  return true;
+}
+
+/// 投屏 from a movie's page: a TV picked, the movie started there, its controls shown.
+Future<void> castItem(BuildContext context, LibraryItem it, {int part = 0, Duration? Function(int part)? resumeAt}) async {
+  if (await pickAndCast(context, it, part: part, resumeAt: resumeAt) && context.mounted) await showCastControls(context);
 }
 
 class _TvPicker extends StatefulWidget {
-  const _TvPicker({required this.item, required this.part, this.resumeAt});
+  const _TvPicker({required this.item, required this.part, this.resumeAt, this.choosePart = true});
 
   final LibraryItem item;
   final int part;
   final Duration? Function(int part)? resumeAt;
+
+  /// Which part may be picked (from the player: the one playing).
+  final bool choosePart;
 
   @override
   State<_TvPicker> createState() => _TvPickerState();
 }
 
 class _TvPickerState extends State<_TvPicker> {
-  List<DlnaDevice>? _tvs;
+  DlnaDiscovery? _found;
   late int _part = widget.part;
   bool _resume = true;
 
@@ -74,20 +90,21 @@ class _TvPickerState extends State<_TvPicker> {
   }
 
   Future<void> _search() async {
-    if (_tvs != null) setState(() => _tvs = null);
-    List<DlnaDevice> found;
+    if (_found != null) setState(() => _found = null);
+    DlnaDiscovery found;
     try {
       found = await tvFinder();
-    } catch (_) {
-      found = const [];
+    } catch (e) {
+      found = DlnaDiscovery([], problems: ['$e']);
     }
-    if (mounted) setState(() => _tvs = found);
+    if (mounted) setState(() => _found = found);
   }
 
   @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
-    final tvs = _tvs;
+    final found = _found;
+    final tvs = found?.devices;
     final at = widget.resumeAt?.call(_part);
     return AlertDialog(
       title: const Text('投屏到电视'),
@@ -97,7 +114,7 @@ class _TvPickerState extends State<_TvPicker> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (widget.item.videos.length > 1) ...[
+            if (widget.choosePart && widget.item.videos.length > 1) ...[
               Wrap(spacing: 8, children: [
                 for (var i = 0; i < widget.item.videos.length; i++)
                   ChoiceChip(label: Text('第 ${i + 1} 部分'), selected: _part == i, onSelected: (_) => setState(() => _part = i)),
@@ -121,14 +138,17 @@ class _TvPickerState extends State<_TvPicker> {
                 ]),
               )
             else if (tvs.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                child: Text(
-                  '没有找到可以投屏的电视。\n\n'
-                  '· 电视和这台设备要连在同一个 Wi-Fi（同一个路由器）下；\n'
-                  '· 电视要打开投屏功能（「无线投屏」「DLNA」，有的电视要先打开投屏应用）；\n'
-                  '· 酒店、公司的 Wi-Fi 常常不让设备之间互相连接，这时找不到是正常的。',
-                  style: TextStyle(color: p.muted, height: 1.5),
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const Text('没有找到可以投屏的电视。', style: TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 8),
+                    for (final h in castHints(found!))
+                      Padding(padding: const EdgeInsets.only(bottom: 6), child: Text('· $h', style: TextStyle(color: p.muted, height: 1.45))),
+                    const SizedBox(height: 6),
+                    SelectableText(castDetails(found), style: TextStyle(color: p.muted, fontSize: 11.5, height: 1.4)),
+                  ]),
                 ),
               )
             else
@@ -250,10 +270,13 @@ class _CastControlsState extends State<_CastControls> {
 
 /// The movie page's 投屏 (or, while it plays on a TV, the way back to its controls).
 class CastButton extends StatelessWidget {
-  const CastButton(this.item, {super.key, this.resumeAt});
+  const CastButton(this.item, {super.key, this.resumeAt, this.onlyWhileCasting = false});
 
   final LibraryItem item;
   final Duration? Function(int part)? resumeAt;
+
+  /// Shown only while this movie plays on a TV (a phone: 投屏 is the player's).
+  final bool onlyWhileCasting;
 
   @override
   Widget build(BuildContext context) {
@@ -268,6 +291,7 @@ class CastButton extends StatelessWidget {
             label: Text('投屏中 · ${c.device!.name}', overflow: TextOverflow.ellipsis),
           );
         }
+        if (onlyWhileCasting) return const SizedBox.shrink();
         return OutlinedButton.icon(
           onPressed: () => castItem(context, item, resumeAt: resumeAt),
           icon: const Icon(Icons.cast_rounded, size: 18),

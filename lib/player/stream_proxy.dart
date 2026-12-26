@@ -47,6 +47,12 @@ const javFreshHeader = 'X-Jav-Fresh';
 ///
 /// When mpv hangs up and does not come back (the movie was closed), or the
 /// player says it is gone ([release]), every request to the CDN ends at once.
+///
+/// Some movies keep their sound far from their picture in the file (re-encoded
+/// ones). mpv then jumps between the two for every few frames, each time with a new
+/// request: ~80 a second, its cache hardly filling. Such a movie ([soundApart]) is read
+/// by mpv twice, side by side: the picture as ever, the sound from the same URL with
+/// `?lane=1` - each straight on. One lane's reads do not end the other's.
 class JavStreamProxy {
   JavStreamProxy({
     this.chunkSize = 2 << 20,
@@ -73,6 +79,9 @@ class JavStreamProxy {
 
   /// Chunks kept coming ahead of where mpv reads.
   final int readAhead;
+
+  /// The same for the sound read on its own (lane 1): little of the file is sound.
+  static const _soundAhead = 3;
 
   /// The most chunks one request asks for (fewer on a slower connection, near
   /// the end, or before a chunk that is already here).
@@ -234,6 +243,49 @@ class JavStreamProxy {
     if (from < last && !s.closed) _want(s, math.max(1, from), last - 1);
   }
 
+  /// Where the sound and the picture are in the file, from its index (moov) - which mpv
+  /// needs before it plays, so nothing more is fetched for this. Null: no telling.
+  Future<Mp4Layout?> _readLayout(_Session s) async {
+    final size = s.size!;
+    final until = DateTime.now().add(const Duration(seconds: 30));
+    // chunk [i] once [need] bytes of it are here (not all of it: playing waits for this)
+    Future<_Chunk?> chunk(int i, int need) async {
+      while (!s.closed && DateTime.now().isBefore(until)) {
+        final c = _chunkFor(s, i);
+        if (c == null) {
+          s.fetched.remove(i); // (come and let go of since: once more)
+          _want(s, i, i);
+          if (_chunkFor(s, i) == null) await s.changed.timeout(const Duration(seconds: 2), onTimeout: () {});
+          continue;
+        }
+        if (c.error != null) return null;
+        if (c.isDone || c.length >= need) return c;
+        await c.changed.timeout(const Duration(seconds: 2), onTimeout: () {});
+      }
+      return null;
+    }
+
+    final first = await chunk(0, math.min(size, 64 << 10));
+    if (first == null || first.base > 0) return null;
+    final where = mp4Index(first.bytes(), size);
+    if (where == null || where.$2 - where.$1 > maxIndex) return null;
+    final (from, to) = where;
+    final a = from ~/ chunkSize, b = (to - 1) ~/ chunkSize;
+    if (b > a) _want(s, math.max(1, a), b);
+    final out = BytesBuilder(copy: false);
+    for (var i = a; i <= b; i++) {
+      final need = math.min(chunkSize, to - i * chunkSize);
+      final c = await chunk(i, need);
+      if (c == null) return null;
+      final skip = i == a ? from - a * chunkSize : 0;
+      if (c.base > skip) return null; // (begun part way, after where it is needed from)
+      out.add(Uint8List.sublistView(c.bytes(), skip - c.base, need - c.base));
+    }
+    final layout = mp4Layout(out.takeBytes(), size);
+    trace('layout: ${layout == null ? 'no telling' : '${layout.apart ? 'sound apart' : 'sound next to the picture'}, ${layout.rate.round()} B/s'}');
+    return layout;
+  }
+
   Future<void> close() async {
     for (final s in _sessions.values) {
       _dispose(s);
@@ -331,13 +383,9 @@ class JavStreamProxy {
   void _pump(_Session s, {bool settled = false}) {
     if (s.closed) return;
     final last = _last(s);
-    _Reader? reader;
-    for (final r in s.readers.reversed) {
-      if (r.alive) {
-        reader = r;
-        break;
-      }
-    }
+    final reader = _readerOf(s); // (the picture's, or all there is)
+    final sound = _readerOf(s, lane: 1);
+    final readers = [if (reader != null) reader, if (sound != null) sound];
     // (a stretch the page asked for is done once all of it came - once: what the
     // cache let go of since, mpv no longer needs from there)
     s.pinned.removeWhere((w) {
@@ -346,8 +394,13 @@ class JavStreamProxy {
       }
       return true;
     });
+    List<int> ahead(_Reader r, int n) => [r.chunk, last == null ? r.chunk + n : math.min(last, r.chunk + n)];
     final wants = <List<int>>[
-      if (reader != null) [reader.chunk, last == null ? reader.chunk + readAhead : math.min(last, reader.chunk + readAhead)],
+      // (with the sound read on its own: a little of the picture, then the sound, then the
+      // rest of the picture - or the sound would wait behind all of that)
+      if (reader != null && sound != null) ahead(reader, _seekChunks),
+      if (sound != null) ahead(sound, _soundAhead),
+      if (reader != null) ahead(reader, readAhead),
       ...s.pinned,
     ];
     bool wanted(int i) => wants.any((w) => i >= w[0] && i <= w[1]);
@@ -368,7 +421,7 @@ class JavStreamProxy {
         // now reads, and the fast ones - done first, so taken up most - are kept.
         // With no player left (the movie was closed) none is let end: nobody
         // would read it.
-        if (reader == null || (_msLeft(t) ?? 600) > 1500) _abort(t);
+        if (readers.isEmpty || (_msLeft(t) ?? 600) > 1500) _abort(t);
       }
       final stale = [
         for (final e in s.inflight.entries)
@@ -383,31 +436,37 @@ class JavStreamProxy {
     // (a fast one about to end beats a slow one free now). With no room, it waits
     // for the one that brings it soonest, unless even that takes over 1.5 s:
     // then the request that would take longest makes room.
-    final waiting = reader != null && !_covered(s, reader.chunk) && (last == null || reader.chunk <= last);
-    _Transfer? soon;
-    if (waiting) {
+    // (Each of the two when the sound is read on its own: neither takes the request that
+    // brings what the other waits for.)
+    final late = <int>{}; // chunks left to a request on its way
+    var taken = 0; // room the first one is about to take
+    for (final r in readers) {
+      if (_covered(s, r.chunk) || (last != null && r.chunk > last)) continue;
       const ttfb = 220.0; // ms, for a new place in the file
-      final full = s.transfers.length >= maxUpstream;
+      final full = s.transfers.length + taken >= maxUpstream;
       final now = _cdn.idleRate(s.cdn) ?? s.rate ?? _typicalRate;
       final fresh = ttfb + chunkSize / now;
+      _Transfer? soon;
       var best = full ? 1500.0 : fresh;
       for (final t in s.transfers) {
         // (one asked for after mpv came here is not waited for - waiting for those,
         // one after the other, mpv could wait for ever)
-        if (!t.born.isBefore(reader.born) || _slow(t)) continue;
+        if (!t.born.isBefore(r.born) || _slow(t)) continue;
         final left = _msLeft(t);
-        final r = _rateOf(t);
-        if (left == null || r == null) continue;
-        final cost = left + ttfb + chunkSize / r;
+        final rate = _rateOf(t);
+        if (left == null || rate == null) continue;
+        final cost = left + ttfb + chunkSize / rate;
         if (cost < best) {
           best = cost;
           soon = t;
         }
       }
+      bool others(_Transfer t) => readers.any((o) => o != r && o.chunk >= t.at && o.chunk <= t.last);
       if (soon == null && full) {
         _Transfer? drop;
         var most = -1.0;
         for (final t in s.transfers) {
+          if (others(t)) continue;
           var left = _msLeft(t) ?? double.infinity;
           if (_fastConn(t)) left /= 2; // (a fast connection is kept rather)
           if (left > most) {
@@ -425,7 +484,7 @@ class JavStreamProxy {
         _Transfer? drop;
         var most = -1.0;
         for (final t in s.transfers) {
-          if (wanted(t.at)) continue;
+          if (wanted(t.at) || others(t)) continue;
           var left = _msLeft(t) ?? double.infinity;
           if (_fastConn(t)) left /= 2;
           if (left > most) {
@@ -438,50 +497,75 @@ class JavStreamProxy {
           soon = null;
         }
       }
+      if (soon != null) {
+        late.add(r.chunk);
+      } else if (!_covered(s, r.chunk)) {
+        taken++;
+      }
+    }
+    // (what both wait for first: one request each)
+    if (readers.length > 1) {
+      for (final r in readers) {
+        if (!_covered(s, r.chunk) && !late.contains(r.chunk)) _fill(s, ahead(r, r.lane == 0 ? readAhead : _soundAhead), late, most: 1);
+      }
     }
     for (final w in wants) {
-      var i = w[0];
-      while (i <= w[1] && s.transfers.length < maxUpstream && (last == null || i <= last)) {
-        if (_covered(s, i) || (soon != null && i == reader!.chunk)) {
-          i++;
-          continue;
-        }
-        // One request at a time is "quick" - a single chunk - and the other runs
-        // long: the long one keeps the bytes coming with few waits for a first
-        // byte (~100-250 ms each), and the quick one's connection is almost always
-        // about to be free and warm for a seek.
-        final quick = !_steady(s) && !s.transfers.any((t) => t.quick);
-        // The other one is as long as ~0.35 s (cut to fit the connection it gets,
-        // see [_fit]) - the wait for its first byte is then a small part of it, and
-        // at a seek it is about to end, so its connection is kept - except for the
-        // first chunks of a read (a seek, the start): mpv needs those before it
-        // plays, and one chunk per request has both connections bring them at once
-        // (on one long request, a slow connection would hold them all up).
-        var run = 1;
-        if (!quick && !(reader != null && w[0] == reader.chunk && i <= reader.first + _seekChunks)) {
-          final rate = s.rate;
-          run = rate == null ? runChunks : math.max(1, math.min(runChunks, (rate * _runMs(s) / chunkSize).round()));
-        }
-        var j = i;
-        // (it stops before a chunk an earlier request left part done: the answer
-        // brings each chunk from its start, so that one's bytes would come twice,
-        // the second time after the first - it goes on from where it stopped, in a
-        // request of its own)
-        while (j + 1 <= w[1] &&
-            j + 1 - i < run &&
-            (last == null || j + 1 <= last) &&
-            !_covered(s, j + 1) &&
-            s.inflight[j + 1] == null) {
-          j++;
-        }
-        // After a seek mpv reads from somewhere inside a chunk: the request starts
-        // there, not at the chunk's start (that would be up to 2 MB to wait for).
-        final from = reader != null && i == reader.chunk && s.inflight[i] == null
-            ? reader.offset - reader.offset % _skipStep
-            : 0;
-        _start(s, i, j, base: from, quick: quick);
-        i = j + 1;
+      _fill(s, w, late);
+    }
+  }
+
+  /// Requests for what is missing of the chunks [w] (from, to), as far as there is room for
+  /// them ([most] at most); not for those in [late], which one on its way goes on to.
+  void _fill(_Session s, List<int> w, Set<int> late, {int most = 1 << 20}) {
+    final last = _last(s);
+    final reader = _readerOf(s);
+    final sound = _readerOf(s, lane: 1);
+    var started = 0;
+    var i = w[0];
+    while (i <= w[1] && s.transfers.length < maxUpstream && (last == null || i <= last)) {
+      if (started >= most) return;
+      if (_covered(s, i) || late.contains(i)) {
+        i++;
+        continue;
       }
+      // One request at a time is "quick" - a single chunk - and the other runs
+      // long: the long one keeps the bytes coming with few waits for a first
+      // byte (~100-250 ms each), and the quick one's connection is almost always
+      // about to be free and warm for a seek.
+      final quick = !_steady(s) && !s.transfers.any((t) => t.quick);
+      // The other one is as long as ~0.35 s (cut to fit the connection it gets,
+      // see [_fit]) - the wait for its first byte is then a small part of it, and
+      // at a seek it is about to end, so its connection is kept - except for the
+      // first chunks of a read (a seek, the start): mpv needs those before it
+      // plays, and one chunk per request has both connections bring them at once
+      // (on one long request, a slow connection would hold them all up).
+      var run = 1;
+      if (!quick && !(reader != null && i >= reader.chunk && i <= reader.first + _seekChunks)) {
+        final rate = s.rate;
+        run = rate == null ? runChunks : math.max(1, math.min(runChunks, (rate * _runMs(s) / chunkSize).round()));
+      }
+      var j = i;
+      // (it stops before a chunk an earlier request left part done: the answer
+      // brings each chunk from its start, so that one's bytes would come twice,
+      // the second time after the first - it goes on from where it stopped, in a
+      // request of its own)
+      while (j + 1 <= w[1] &&
+          j + 1 - i < run &&
+          (last == null || j + 1 <= last) &&
+          !_covered(s, j + 1) &&
+          s.inflight[j + 1] == null) {
+        j++;
+      }
+      // After a seek mpv reads from somewhere inside a chunk: the request starts
+      // there, not at the chunk's start (that would be up to 2 MB to wait for).
+      final at = [
+        for (final r in [reader, sound])
+          if (r != null && r.chunk == i) r.offset
+      ];
+      final from = at.isNotEmpty && s.inflight[i] == null ? at.reduce(math.min) : 0;
+      _start(s, i, j, base: from - from % _skipStep, quick: quick);
+      started++;
+      i = j + 1;
     }
   }
 
@@ -590,7 +674,7 @@ class JavStreamProxy {
         s.misses = t.recent >= from * 1.5 ? 0 : s.misses + 1;
       }
     }
-    if (_unstick(s, _readerOf(s))) return;
+    if (_unstick(s, _readerOf(s)) || _unstick(s, _readerOf(s, lane: 1))) return;
     if (_steady(s)) _retireSlow(s);
     final good = s.goodRate;
     for (final t in [...s.transfers]) {
@@ -693,9 +777,10 @@ class JavStreamProxy {
     return true;
   }
 
-  _Reader? _readerOf(_Session s) {
+  /// Where mpv reads now ([lane] 1: the sound, when it is read on its own).
+  _Reader? _readerOf(_Session s, {int lane = 0}) {
     for (final r in s.readers.reversed) {
-      if (r.alive) return r;
+      if (r.alive && r.lane == lane) return r;
     }
     return null;
   }
@@ -1003,23 +1088,19 @@ class JavStreamProxy {
     s.cache.remove(i);
     s.cache[i] = data;
     s.cachedBytes += data.length;
-    if (s.cachedBytes <= cacheBytes) return;
-    _Reader? reader;
-    for (final r in s.readers.reversed) {
-      if (r.alive) {
-        reader = r;
-        break;
-      }
-    }
+    final reader = _readerOf(s), sound = _readerOf(s, lane: 1);
     while (s.cachedBytes > cacheBytes && s.cache.length > 1) {
-      // the oldest one the player does not read next
+      // the one read again last: never (behind where mpv reads: the oldest of those), else
+      // the farthest ahead
       var victim = s.cache.keys.first;
-      if (reader != null) {
-        for (final k in s.cache.keys) {
-          if (k < reader.chunk || k > reader.chunk + readAhead) {
-            victim = k;
-            break;
-          }
+      var farthest = -1;
+      for (final k in s.cache.keys) {
+        var next = 1 << 40;
+        if (reader != null && k >= reader.chunk) next = k - reader.chunk;
+        if (sound != null && k >= sound.chunk && k <= sound.chunk + _soundAhead) next = math.min(next, k - sound.chunk);
+        if (next > farthest) {
+          farthest = next;
+          victim = k;
         }
       }
       s.cachedBytes -= s.cache.remove(victim)!.length;
@@ -1066,6 +1147,14 @@ class JavStreamProxy {
         res.statusCode = HttpStatus.notFound;
         return;
       }
+      if (req.uri.queryParameters.containsKey('layout')) {
+        // the player asks, before it opens the movie: see [soundApart]
+        final layout = await (s.layout ??= _readLayout(s).catchError((Object _) => null));
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'apart': layout?.apart ?? false, 'rate': layout?.rate ?? 0}));
+        return;
+      }
+      final lane = req.uri.queryParameters['lane'] == '1' ? 1 : 0;
       var start = 0;
       var end = size - 1;
       final range = RegExp(r'bytes=(\d*)-(\d*)').firstMatch(req.headers.value(HttpHeaders.rangeHeader) ?? '');
@@ -1090,17 +1179,17 @@ class JavStreamProxy {
       res.contentLength = end - start + 1;
       if (req.method == 'HEAD') return;
 
-      trace('mpv reads ${req.headers.value(HttpHeaders.rangeHeader)} (chunk ${start ~/ chunkSize})');
+      trace('mpv reads ${req.headers.value(HttpHeaders.rangeHeader)} (chunk ${start ~/ chunkSize}${lane == 1 ? ', the sound' : ''})');
       // The body goes on the connection itself, which tells at once when mpv
       // hangs up (a seek, or the movie closed). dart:io's response never does:
       // writing to a connection mpv closed just goes on succeeding, and the read
       // went on with nobody there, fetching the rest of the movie from the CDN.
       final sock = socket = await res.detachSocket();
-      // mpv reads a file through one connection at a time: a new request
-      // means it seeked, and whatever the older ones still wanted is moot.
-      final reader = _Reader(start ~/ chunkSize, start % chunkSize);
+      // mpv reads a file through one connection at a time (one for each lane): a new
+      // request means it seeked, and whatever the older ones still wanted is moot.
+      final reader = _Reader(start ~/ chunkSize, start % chunkSize, lane);
       for (final old in s.readers) {
-        old.alive = false;
+        if (old.lane == lane) old.alive = false;
       }
       s.readers.add(reader);
       void hangUp() {
@@ -1338,7 +1427,10 @@ class _Transfer {
 }
 
 class _Reader {
-  _Reader(this.chunk, this.offset) : first = chunk;
+  _Reader(this.chunk, this.offset, this.lane) : first = chunk;
+
+  /// 0: the movie; 1: its sound, read on its own.
+  final int lane;
 
   /// Where it reads now: the chunk, and the offset in it.
   int chunk;
@@ -1388,6 +1480,9 @@ class _Session {
 
   /// Chunks that came whole (for [pinned]).
   final fetched = <int>{};
+
+  /// How the file is laid out (null in it: no telling), once asked for.
+  Future<Mp4Layout?>? layout;
   Timer? settle;
 
   /// Bytes per ms the quick requests have been getting (after their first byte).
@@ -1957,6 +2052,177 @@ int? mp4IndexStart(Uint8List head, int size) {
     p += n;
   }
   return null;
+}
+
+/// Where an MP4's index (moov) is, read off the file's first boxes ([head]): from, to (to
+/// the end of the file when it comes after the media data); null: it can't tell.
+(int, int)? mp4Index(Uint8List head, int size) {
+  final end = mp4IndexStart(head, size);
+  if (end != null) return (end, size);
+  final b = ByteData.sublistView(head);
+  for (var p = 0; p + 8 <= head.length;) {
+    final n = b.getUint32(p);
+    if (n < 8) return null;
+    if (String.fromCharCodes(head, p + 4, p + 8) == 'moov') return (p, math.min(size, p + n));
+    p += n;
+  }
+  return null;
+}
+
+/// How an MP4 is laid out: whether its sound is [apart] from its picture in the file, and
+/// its bytes per second.
+class Mp4Layout {
+  const Mp4Layout({required this.apart, required this.rate});
+
+  final bool apart;
+  final double rate;
+}
+
+/// Reads [index] (boxes, the moov among them). The sound is apart when, at most moments
+/// of the movie, it is not among the picture of the second or so around: mpv's demuxer
+/// (ffmpeg's) reads on in the file until sound and picture are over 1 s from each other,
+/// then jumps to the one behind, for each frame. Null: no telling (no sound, fragments ...).
+Mp4Layout? mp4Layout(Uint8List index, int size) {
+  final b = ByteData.sublistView(index);
+  // the boxes in [from]-[to]: type, start and end of what is in them
+  Iterable<(String, int, int)> boxes(int from, int to) sync* {
+    for (var p = from; p + 8 <= to;) {
+      var n = b.getUint32(p);
+      var h = 8;
+      if (n == 1 && p + 16 <= to) {
+        n = b.getUint32(p + 8) * 0x100000000 + b.getUint32(p + 12);
+        h = 16;
+      } else if (n == 0) {
+        n = to - p;
+      }
+      if (n < h) return;
+      yield (String.fromCharCodes(index, p + 4, p + 8), p + h, math.min(to, p + n));
+      p += n;
+    }
+  }
+
+  (int, int)? inside((int, int)? at, String type) {
+    if (at == null) return null;
+    for (final (t, x, y) in boxes(at.$1, at.$2)) {
+      if (t == type) return (x, y);
+    }
+    return null;
+  }
+
+  try {
+    final moov = inside((0, index.length), 'moov');
+    if (moov == null) return null;
+    _Mp4Track? picture, sound;
+    for (final (type, x, y) in boxes(moov.$1, moov.$2)) {
+      if (type != 'trak') continue;
+      final mdia = inside((x, y), 'mdia');
+      final hdlr = inside(mdia, 'hdlr'), mdhd = inside(mdia, 'mdhd'), stbl = inside(inside(mdia, 'minf'), 'stbl');
+      if (hdlr == null || mdhd == null || stbl == null) continue;
+      final kind = String.fromCharCodes(index, hdlr.$1 + 8, hdlr.$1 + 12);
+      if (kind != 'vide' && kind != 'soun') continue;
+      final long = index[mdhd.$1] == 1;
+      final wide = inside(stbl, 'co64');
+      final stts = inside(stbl, 'stts'), stsc = inside(stbl, 'stsc'), stsz = inside(stbl, 'stsz'), chunks = wide ?? inside(stbl, 'stco');
+      if (stts == null || stsc == null || stsz == null || chunks == null) continue;
+      final t = _Mp4Track(b, b.getUint32(mdhd.$1 + (long ? 20 : 12)), stts.$1, stsc.$1, stsz.$1, chunks.$1, wide != null);
+      if (t.samples == 0 || t.chunkCount == 0 || t.scale == 0) continue;
+      // (a cover picture is a video track too, of one sample)
+      if (kind == 'vide' && (picture == null || t.samples > picture.samples)) picture = t;
+      if (kind == 'soun') sound ??= t;
+    }
+    if (picture == null || sound == null) return null;
+    final secs = math.min(picture.seconds, sound.seconds);
+    if (secs < 20) return null;
+    const near = 1.2; // s
+    var apart = 0, looked = 0;
+    for (var i = 1; i < 16; i++) {
+      final t = secs * i / 16;
+      final at = sound.offsetAt(t), before = picture.offsetAt(t - near), after = picture.offsetAt(t + near);
+      looked++;
+      if (at < before - (256 << 10) || at > after + (256 << 10)) apart++;
+    }
+    return Mp4Layout(apart: apart * 2 > looked, rate: size / math.max(picture.seconds, sound.seconds));
+  } on RangeError {
+    return null; // (cut short, or not what it says)
+  }
+}
+
+/// One track's sample tables, in the index's bytes.
+class _Mp4Track {
+  _Mp4Track(this.b, this.scale, this.stts, this.stsc, this.stsz, this.stco, this.wide);
+
+  final ByteData b;
+  final int scale, stts, stsc, stsz, stco;
+  final bool wide;
+
+  int get samples => b.getUint32(stsz + 8);
+  int get chunkCount => b.getUint32(stco + 4);
+
+  late final double seconds = () {
+    var ticks = 0;
+    for (var i = 0, n = b.getUint32(stts + 4); i < n; i++) {
+      ticks += b.getUint32(stts + 8 + i * 8) * b.getUint32(stts + 12 + i * 8);
+    }
+    return ticks / scale;
+  }();
+
+  /// Where in the file the sample at [t] s is.
+  int offsetAt(double t) {
+    // the sample
+    var left = (t * scale).round();
+    var sample = 0;
+    for (var i = 0, n = b.getUint32(stts + 4); i < n; i++) {
+      final count = b.getUint32(stts + 8 + i * 8), each = b.getUint32(stts + 12 + i * 8);
+      if (each > 0 && left < count * each) {
+        sample += math.max(0, left) ~/ each;
+        break;
+      }
+      left -= count * each;
+      sample += count;
+    }
+    sample = math.min(sample, samples - 1);
+    // its chunk, and the first sample in that
+    var chunk = 0, first = 0;
+    for (var i = 0, n = b.getUint32(stsc + 4); i < n; i++) {
+      final from = b.getUint32(stsc + 8 + i * 12) - 1, each = b.getUint32(stsc + 12 + i * 12);
+      final to = i + 1 < n ? b.getUint32(stsc + 20 + i * 12) - 1 : chunkCount;
+      if (each > 0 && sample < first + (to - from) * each) {
+        chunk = from + (sample - first) ~/ each;
+        first += (chunk - from) * each;
+        break;
+      }
+      first += (to - from) * each;
+    }
+    final p = stco + 8 + chunk * (wide ? 8 : 4);
+    var at = wide ? b.getUint32(p) * 0x100000000 + b.getUint32(p + 4) : b.getUint32(p);
+    final same = b.getUint32(stsz + 4);
+    if (same > 0) return at + (sample - first) * same;
+    for (var i = first; i < sample; i++) {
+      at += b.getUint32(stsz + 12 + i * 4);
+    }
+    return at;
+  }
+}
+
+/// Whether the movie at [local] (a loopback URL [JavStreamProxy.wrap] gave, in this
+/// process or the main window's) keeps its sound apart from its picture: how many seconds
+/// mpv is to read ahead then (sound and picture the same, or the sound - small - would be
+/// read to its end first); null: it does not, or no telling. Never throws.
+Future<int?> soundApart(String local, {int aheadBytes = 256 << 20}) async {
+  final client = HttpClient();
+  try {
+    final req = await client.getUrl(Uri.parse(local).replace(queryParameters: {'layout': '1'}));
+    final resp = await req.close();
+    if (resp.statusCode != HttpStatus.ok) return null;
+    final d = jsonDecode(await resp.transform(utf8.decoder).join()) as Map;
+    final rate = (d['rate'] as num).toDouble();
+    if (d['apart'] != true || rate <= 0) return null;
+    return (aheadBytes / rate * 0.9).clamp(30, 300).round();
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
 }
 
 /// --dart-define=JAVHUB_TRACE=true: the steps of starting / seeking a video, with
